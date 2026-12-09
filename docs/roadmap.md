@@ -2,7 +2,7 @@
 
 Track A external dogfooding roadmap for `mo-links` (`v0.1.x`). Every milestone logs all Mo friction and bugs into [DOGFOOD_LOG.md](../DOGFOOD_LOG.md).
 
-- [ ] **M1 — External Toolchain Bootstrap, Kits, Auth & SQLite Schema**
+- [x] **M1 — External Toolchain Bootstrap, Kits, Auth & SQLite Schema**
   - Install fresh `mo 0.9.5` from `robertguss/mo` `main` (`643731cc`) into `~/.local/bin/mo` and verify external project setup (`mo.toml`, `mo kit add arvo-auth arvo-web`).
   - Implement SQLite schema (`collections`, `links`, `links_fts` FTS5) + URL canonicalization + SSRF guard + `arvo-auth` single-owner login.
   - **Exit Gate:** `mo check` and `mo test` pass with zero-socket `Sqlite.fake` + `HttpServer.fake` tests; initial bootstrap friction logged in `DOGFOOD_LOG.md`.
