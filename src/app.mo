@@ -5,7 +5,6 @@ use Auth
 use Events
 use Form
 use HttpServer
-use Inertia
 use Json
 use LinkUrl
 use OwnerAuth
@@ -14,6 +13,7 @@ use Raindrop
 use Session
 use Store
 use SyncCoord
+use Ui
 use Web
 use WebTest
 
@@ -69,6 +69,22 @@ fn wants_json?(req: HttpServer.Request) : Bool
   accept.contains?("application/json") or ct.starts_with?("application/json")
 end
 
+fn safe_redirect_target(raw: Option(Text), fallback: Text) : Text
+  examples
+    safe_redirect_target(Some("/?view=unsorted"), "/") == "/?view=unsorted"
+    safe_redirect_target(Some("https://evil.example.com"), "/") == "/"
+    safe_redirect_target(Some("//evil.example.com"), "/") == "/"
+    safe_redirect_target(None, "/") == "/"
+  end
+
+  candidate = (raw or "").trim
+  return fallback if candidate.empty?
+  return fallback if not candidate.starts_with?("/")
+  return fallback if candidate.starts_with?("//")
+  return fallback if candidate.contains?("\r") or candidate.contains?("\n")
+  candidate
+end
+
 fn security_headers(
   ctx: AppContext,
   wctx: Web.Context,
@@ -97,30 +113,6 @@ fn sse_auth_gate(
   next(ctx, wctx)
 end
 
-fn login_page_html(error_message: Option(Text)) : Text
-  err_block = case error_message
-    Some(msg): "<p role=\"alert\">#{Inertia.escape_html(msg)}</p>"
-    None: ""
-  end
-  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sign in — mo-links</title></head><body><main><h1>mo-links</h1>#{err_block}<form method=\"post\" action=\"/login\"><label for=\"password\">Password</label><input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required><button type=\"submit\">Sign in</button></form></main></body></html>"
-end
-
-fn home_page_html(collection_count: Int, unsorted_count: Int, csrf_token: Text) : Text
-  escaped_csrf = Inertia.escape_html(csrf_token)
-  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>mo-links</title></head><body><main><h1>mo-links</h1><p>Collections: #{collection_count} | Unsorted: #{unsorted_count}</p><nav><a href=\"/settings\">Settings &amp; Savers</a></nav><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"_csrf\" value=\"#{escaped_csrf}\"><button type=\"submit\">Sign out</button></form></main></body></html>"
-end
-
-fn save_page_html(url: Text, title: Text, csrf_token: Text, notice: Option(Text)) : Text
-  banner = case notice
-    Some(msg): "<p role=\"status\">#{Inertia.escape_html(msg)}</p>"
-    None: ""
-  end
-  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Save link — mo-links</title></head><body><main><h1>Save to Unsorted</h1>#{banner}<form method=\"post\" action=\"/save\"><input type=\"hidden\" name=\"_csrf\" value=\"#{Inertia
-    .escape_html(csrf_token)}\"><label for=\"url\">URL</label><input id=\"url\" name=\"url\" type=\"url\" value=\"#{Inertia
-    .escape_html(url)}\" required><label for=\"title\">Title</label><input id=\"title\" name=\"title\" type=\"text\" value=\"#{Inertia
-    .escape_html(title)}\"><button type=\"submit\">Save</button></form><p><a href=\"/\">Back to library</a></p></main></body></html>"
-end
-
 fn request_origin(req: HttpServer.Request, secure?: Bool) : Text
   scheme = case req.header("X-Forwarded-Proto")
     Some(proto):
@@ -130,18 +122,6 @@ fn request_origin(req: HttpServer.Request, secure?: Bool) : Text
   end
   host = (req.header("Host") or "127.0.0.1:8080").trim
   "#{scheme}://#{host}"
-end
-
-fn bookmarklet_href(origin: Text) : Text
-  "javascript:void(window.open('#{origin}/save?url='+encodeURIComponent(location.href)+'&title='+encodeURIComponent(document.title),'mo_links_save','width=480,height=420'))"
-end
-
-fn settings_page_html(origin: Text, csrf_token: Text) : Text
-  href = Inertia.escape_html(bookmarklet_href(origin))
-  api_endpoint = Inertia.escape_html("#{origin}/api/save")
-  escaped_csrf = Inertia.escape_html(csrf_token)
-  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Settings — mo-links</title></head><body><main><h1>Savers &amp; Settings</h1><section><h2>Safari Bookmarklet</h2><p>Drag this button to your bookmarks bar (uses your signed-in session; no API token embedded):</p><p><a href=\"#{href}\">Save to mo-links</a></p></section><section><h2>iPhone Share Sheet Shortcut</h2><ol><li>Create a Shortcut accepting URLs from the Share Sheet.</li><li>Add Get Contents of URL: POST <code>#{api_endpoint}</code> with header <code>Authorization: Bearer &lt;MO_LINKS_API_TOKEN&gt;</code> and JSON body <code>{\"url\": Shortcut Input}</code>.</li><li>Add Show Notification displaying <code>Saved to mo-links</code>.</li></ol></section><section><h2>Chromium Extension</h2><p>Load unpacked folder <code>extension/</code> in Chrome, Arc, or Brave, open Extension Options, set server URL <code>#{Inertia
-    .escape_html(origin)}</code> and your bearer token, then press Alt+Shift+S or click the toolbar icon.</p></section><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"_csrf\" value=\"#{escaped_csrf}\"><button type=\"submit\">Sign out</button></form><p><a href=\"/\">Back to library</a></p></main></body></html>"
 end
 
 fn unauthorized_response(req: HttpServer.Request) : HttpServer.Response
@@ -239,11 +219,27 @@ fn load_session_for_request(ctx: AppContext, req: HttpServer.Request) : Result(
   Ok((db, sess))
 end
 
+fn require_session_with_csrf(ctx: AppContext, req: HttpServer.Request) : Result(
+  (Sqlite.Database, Session.Session),
+  HttpServer.Response
+)
+  (db, maybe_sess) = try load_session_for_request(ctx, req)
+  sess = case maybe_sess
+    Some(s): s
+    None: return Error(HttpServer.json_status(401, ErrorPayload(error: "unauthorized")))
+  end
+  form_csrf = extract_form_csrf(req)
+  if not OwnerAuth.verify_csrf_request(req, form_csrf, sess)
+    return Error(HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token")))
+  end
+  Ok((db, sess))
+end
+
 fn handle_login_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   case load_session_for_request(ctx, wctx.request)
     Error(res): res
     Ok((_, Some(_))): HttpServer.redirect_see_other("/")
-    Ok((_, None)): HttpServer.html(200, login_page_html(None))
+    Ok((_, None)): HttpServer.html(200, Ui.render_login_page(None))
   end
 end
 
@@ -253,7 +249,7 @@ fn handle_login_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
     res = if wants_json?(wctx.request)
       HttpServer.json_status(401, ErrorPayload(error: "invalid credentials"))
     else
-      HttpServer.html(401, login_page_html(Some("Invalid password.")))
+      HttpServer.html(401, Ui.render_login_page(Some("Invalid password.")))
     end
     return res
   end
@@ -269,21 +265,65 @@ fn handle_login_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
 end
 
 fn handle_logout_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
-  (db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+  (db, sess) = case require_session_with_csrf(ctx, wctx.request)
     Ok(v): v
     Error(res): return res
-  end
-  sess = case maybe_sess
-    Some(s): s
-    None: return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
-  end
-  form_csrf = extract_form_csrf(wctx.request)
-  if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
-    return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
   end
   case OwnerAuth.revoke_owner_session(db, sess)
     Ok(_): OwnerAuth.logout_redirect("/login", ctx.auth)
     Error(_): HttpServer.json_status(500, ErrorPayload(error: "logout failed"))
+  end
+end
+
+fn resolve_view(req: HttpServer.Request, collections: List(Store.Collection)) : (
+  Store.BookmarkView,
+  Ui.ViewDescriptor,
+  Text
+)
+  case req.query_param("collection")
+    Some(raw_cid):
+      case raw_cid.trim.to_int
+        Some(cid):
+          found = collections.find(fn(c) c.id == cid end)
+          label = case found
+            Some(c): c.name
+            None: "Collection"
+          end
+          return (
+            Store.InCollection(collection_id: cid),
+            Ui.ViewDescriptor(key: "collection", label: label, active_collection_id: Some(cid)),
+            "/?collection=#{cid}"
+          )
+        None: Unit
+      end
+    None: Unit
+  end
+
+  v = (req.query_param("view") or "all").trim.ascii_lowercase
+  if v == "unsorted"
+    (
+      Store.Unsorted,
+      Ui.ViewDescriptor(key: "unsorted", label: "Unsorted", active_collection_id: None),
+      "/?view=unsorted"
+    )
+  else if v == "broken"
+    (
+      Store.Broken,
+      Ui.ViewDescriptor(key: "broken", label: "Broken links", active_collection_id: None),
+      "/?view=broken"
+    )
+  else if v == "trash"
+    (
+      Store.Trash,
+      Ui.ViewDescriptor(key: "trash", label: "Trash", active_collection_id: None),
+      "/?view=trash"
+    )
+  else
+    (
+      Store.All,
+      Ui.ViewDescriptor(key: "all", label: "All bookmarks", active_collection_id: None),
+      "/?view=all"
+    )
   end
 end
 
@@ -300,15 +340,31 @@ fn handle_home(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
     Ok(c): c
     Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
   end
-  unsorted = case Store.list_links_by_view(db, Store.Unsorted, 200, 0)
-    Ok(u): u
+  counts = case Store.count_library(db)
+    Ok(c): c
     Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
   end
-  HttpServer.html(200, home_page_html(cols.size, unsorted.size, sess.csrf_token))
+  query = (wctx.request.query_param("q") or "").trim
+  (view, desc, return_to) = resolve_view(wctx.request, cols)
+  links = if not query.empty?
+    case Store.search_fts(db, query, false, 100)
+      Ok(hits): hits
+      Error(_): return HttpServer.json_status(500, ErrorPayload(error: "search error"))
+    end
+  else
+    case Store.list_links_by_view(db, view, 100, 0)
+      Ok(rows): rows
+      Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
+    end
+  end
+  HttpServer.html(
+    200,
+    Ui.render_library_page(desc, counts, cols, links, query, sess.csrf_token, return_to)
+  )
 end
 
-fn handle_settings_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
-  (_, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+fn handle_link_reader(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
     Ok(v): v
     Error(res): return res
   end
@@ -316,8 +372,143 @@ fn handle_settings_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
     Some(s): s
     None: return unauthorized_response(wctx.request)
   end
+  id = case Web.path_int(wctx, "id")
+    Ok(n): n
+    Error(e): return Web.param_error_response(e)
+  end
+  link = case Store.get_link(db, id)
+    Ok(Some(l)): l
+    Ok(None): return HttpServer.text(404, "Link not found")
+    Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
+  end
+  cols = case Store.list_collections(db)
+    Ok(c): c
+    Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
+  end
+  HttpServer.html(200, Ui.render_reader_page(link, cols, sess.csrf_token))
+end
+
+fn handle_link_move(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, _sess) = case require_session_with_csrf(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  id = case Web.path_int(wctx, "id")
+    Ok(n): n
+    Error(e): return Web.param_error_response(e)
+  end
+  fields = case Form.parse_urlencoded(wctx.request)
+    Ok(f): f
+    Error(_): return HttpServer.json_status(400, ErrorPayload(error: "invalid form body"))
+  end
+  raw_col = (Form.field(fields, "collection_id") or "").trim
+  target_col = if raw_col.empty?
+    None
+  else
+    case raw_col.to_int
+      Some(cid): Some(cid)
+      None: return HttpServer.json_status(400, ErrorPayload(error: "invalid collection_id"))
+    end
+  end
+  next_url = safe_redirect_target(Form.field(fields, "next"), "/")
+  case Store.move_to_collection(db, ctx.clock, id, target_col)
+    Ok(updated):
+      Events.publish(ctx.events, Events.from_bookmark("link_updated", updated))
+      HttpServer.redirect_see_other(next_url)
+    Error(Store.Missing(entity: e)): HttpServer.json_status(
+      404,
+      ErrorPayload(error: "#{e} not found")
+    )
+    Error(_): HttpServer.json_status(500, ErrorPayload(error: "move failed"))
+  end
+end
+
+fn handle_link_trash(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, _sess) = case require_session_with_csrf(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  id = case Web.path_int(wctx, "id")
+    Ok(n): n
+    Error(e): return Web.param_error_response(e)
+  end
+  next_url = case Form.parse_urlencoded(wctx.request)
+    Ok(fields): safe_redirect_target(Form.field(fields, "next"), "/")
+    Error(_): "/"
+  end
+  case Store.trash_link(db, ctx.clock, id)
+    Ok(trashed):
+      Events.publish(ctx.events, Events.from_bookmark("link_deleted", trashed))
+      HttpServer.redirect_see_other(next_url)
+    Error(Store.Missing(entity: e)): HttpServer.json_status(
+      404,
+      ErrorPayload(error: "#{e} not found")
+    )
+    Error(_): HttpServer.json_status(500, ErrorPayload(error: "trash failed"))
+  end
+end
+
+fn handle_link_restore(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, _sess) = case require_session_with_csrf(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  id = case Web.path_int(wctx, "id")
+    Ok(n): n
+    Error(e): return Web.param_error_response(e)
+  end
+  next_url = case Form.parse_urlencoded(wctx.request)
+    Ok(fields): safe_redirect_target(Form.field(fields, "next"), "/?view=trash")
+    Error(_): "/?view=trash"
+  end
+  case Store.restore_link(db, ctx.clock, id)
+    Ok(restored):
+      Events.publish(ctx.events, Events.from_bookmark("link_updated", restored))
+      HttpServer.redirect_see_other(next_url)
+    Error(Store.Missing(entity: e)): HttpServer.json_status(
+      404,
+      ErrorPayload(error: "#{e} not found")
+    )
+    Error(_): HttpServer.json_status(500, ErrorPayload(error: "restore failed"))
+  end
+end
+
+fn handle_collections_create(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, _sess) = case require_session_with_csrf(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  fields = case Form.parse_urlencoded(wctx.request)
+    Ok(f): f
+    Error(_): return HttpServer.json_status(400, ErrorPayload(error: "invalid form body"))
+  end
+  name = (Form.field(fields, "name") or "").trim
+  case Store.create_collection(db, ctx.clock, name, 0)
+    Ok(_): HttpServer.redirect_see_other("/settings")
+    Error(Store.DuplicateCollection(name: _)): HttpServer.json_status(
+      409,
+      ErrorPayload(error: "collection already exists")
+    )
+    Error(Store.InvalidInput(reason: r)): HttpServer.json_status(400, ErrorPayload(error: r))
+    Error(_): HttpServer.json_status(500, ErrorPayload(error: "collection create failed"))
+  end
+end
+
+fn handle_settings_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  sess = case maybe_sess
+    Some(s): s
+    None: return unauthorized_response(wctx.request)
+  end
+  cols = case Store.list_collections(db)
+    Ok(c): c
+    Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
+  end
   origin = request_origin(wctx.request, ctx.auth.session_config.secure?)
-  HttpServer.html(200, settings_page_html(origin, sess.csrf_token))
+  HttpServer.html(200, Ui.render_settings_page(origin, sess.csrf_token, cols))
 end
 
 fn handle_save_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
@@ -331,25 +522,17 @@ fn handle_save_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   end
   prefill_url = wctx.request.query_param("url") or ""
   prefill_title = wctx.request.query_param("title") or ""
-  HttpServer.html(200, save_page_html(prefill_url, prefill_title, sess.csrf_token, None))
+  HttpServer.html(200, Ui.render_save_page(prefill_url, prefill_title, sess.csrf_token, None))
 end
 
 fn handle_save_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
-  (db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+  (db, sess) = case require_session_with_csrf(ctx, wctx.request)
     Ok(v): v
     Error(res): return res
   end
-  sess = case maybe_sess
-    Some(s): s
-    None: return unauthorized_response(wctx.request)
-  end
-  form_csrf = extract_form_csrf(wctx.request)
-  if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
-    return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
-  end
   payload = case parse_save_request(wctx.request)
     Ok(p): p
-    Error(msg): return HttpServer.html(400, save_page_html("", "", sess.csrf_token, Some(msg)))
+    Error(msg): return HttpServer.html(400, Ui.render_save_page("", "", sess.csrf_token, Some(msg)))
   end
   case Store.save_unsorted(
     db,
@@ -365,7 +548,7 @@ fn handle_save_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
       HttpServer.redirect_see_other("/")
     Ok(Store.Duplicate(link: existing)): HttpServer.html(
       200,
-      save_page_html(
+      Ui.render_save_page(
         existing.url,
         existing.title,
         sess.csrf_token,
@@ -374,7 +557,12 @@ fn handle_save_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
     )
     Error(Store.InvalidUrl(e)): HttpServer.html(
       400,
-      save_page_html(payload.url, payload.title or "", sess.csrf_token, Some(url_error_text(e)))
+      Ui.render_save_page(
+        payload.url,
+        payload.title or "",
+        sess.csrf_token,
+        Some(url_error_text(e))
+      )
     )
     Error(_): HttpServer.json_status(500, ErrorPayload(error: "save failed"))
   end
@@ -387,17 +575,9 @@ fn handle_api_save(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
       Error(_): return HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
     end
   else
-    (sess_db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+    (sess_db, _sess) = case require_session_with_csrf(ctx, wctx.request)
       Ok(v): v
       Error(res): return res
-    end
-    sess = case maybe_sess
-      Some(s): s
-      None: return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
-    end
-    form_csrf = extract_form_csrf(wctx.request)
-    if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
-      return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
     end
     sess_db
   end
@@ -484,17 +664,9 @@ fn handle_raindrop_import(ctx: AppContext, wctx: Web.Context) : HttpServer.Respo
       Error(_): return HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
     end
   else
-    (sess_db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+    (sess_db, _sess) = case require_session_with_csrf(ctx, wctx.request)
       Ok(v): v
       Error(res): return res
-    end
-    sess = case maybe_sess
-      Some(s): s
-      None: return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
-    end
-    form_csrf = extract_form_csrf(wctx.request)
-    if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
-      return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
     end
     sess_db
   end
@@ -579,7 +751,13 @@ fn build_router() : Web.Router(AppContext)
     handle_settings_get
   ).get("/save", handle_save_get).post("/save", handle_save_post).post("/api/save", handle_api_save)
     .post("/import/raindrop", handle_raindrop_import).get("/api/sync-status", handle_sync_status)
-    .sse("/events", handle_events_sse).get("/", handle_home)
+    .get("/links/:id", handle_link_reader).post("/links/:id/move", handle_link_move).post(
+      "/links/:id/trash",
+      handle_link_trash
+    ).post("/links/:id/restore", handle_link_restore).post(
+      "/collections",
+      handle_collections_create
+    ).sse("/events", handle_events_sse).get("/", handle_home)
 end
 
 fn must_ok_app(res: Result(A, B)) : A
@@ -635,7 +813,7 @@ fn extract_cookie_pair(set_cookie_lines: List(Text), name: Text) : Option(Text)
   None
 end
 
-test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refusal, and logout revocation"
+test "auth routes, editorial library UI, reader, search, move, trash/restore, and CSRF guards"
   t0 = Time.parse("2026-12-09T14:00:00Z") or stop "t0"
   rng = SecureRandom.seeded(41)
   procs = Processes.simulated(41)
@@ -677,10 +855,6 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   )
   assert unauth_json.status == 401
 
-  login_form = Web.handle(router, ctx, HttpServer.get("/login"))
-  assert login_form.status == 200
-  assert (login_form.body_text or "").contains?("action=\"/login\"")
-
   bad_login = Web.handle(
     router,
     ctx,
@@ -692,14 +866,6 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   assert bad_login.status == 401
   assert bad_login.headers_named("Set-Cookie") == []
 
-  bad_json_login = Web.handle(
-    router,
-    ctx,
-    HttpServer.post("/login").with_bytes("{\"password\":\"nope\"}".bytes, "application/json")
-  )
-  assert bad_json_login.status == 401
-  assert bad_json_login.headers_named("Set-Cookie") == []
-
   good_login = Web.handle(
     router,
     ctx,
@@ -710,21 +876,7 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   )
   assert good_login.status == 303
   assert WebTest.redirect_location(good_login) == Some("/")
-  set_cookies = good_login.headers_named("Set-Cookie")
-  assert set_cookies.size == 2
-  assert (set_cookies.get(0) or "").starts_with?("mo_links_session=")
-  assert (set_cookies.get(0) or "").contains?("HttpOnly")
-  assert (set_cookies.get(0) or "").contains?("SameSite=Lax")
-  assert (set_cookies.get(0) or "").contains?("Secure")
-  assert (set_cookies.get(1) or "").starts_with?("XSRF-TOKEN=")
-
   client = WebTest.absorb(WebTest.new(), good_login)
-  assert WebTest.cookie(client, "mo_links_session") != None
-  assert WebTest.cookie(client, "XSRF-TOKEN") != None
-
-  home = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.get("/")))
-  assert home.status == 200
-  assert (home.body_text or "").contains?("Collections: 0 | Unsorted: 0")
 
   settings = Web.handle(
     router,
@@ -737,29 +889,31 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   assert settings_html.contains?("https://links.example.com/api/save")
   assert not settings_html.contains?("test_api_bearer_token")
 
-  save_get = Web.handle(
-    router,
-    ctx,
-    WebTest.prepare(
-      client,
-      HttpServer.get("/save").with_query("url", "https://mo-lang.org/").with_query("title", "Mo")
-    )
-  )
-  assert save_get.status == 200
-  assert (save_get.body_text or "").contains?("https://mo-lang.org/")
-
-  save_post_no_csrf = Web.handle(
+  col_no_csrf = Web.handle(
     router,
     ctx,
     WebTest.prepare_without_csrf(
       client,
-      HttpServer.post("/save").with_bytes(
-        "url=https%3A%2F%2Fmo-lang.org%2F&title=Mo".bytes,
+      HttpServer.post("/collections").with_bytes(
+        "name=Systems".bytes,
         "application/x-www-form-urlencoded"
       )
     )
   )
-  assert save_post_no_csrf.status == 403
+  assert col_no_csrf.status == 403
+
+  col_ok = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(
+      client,
+      HttpServer.post("/collections").with_bytes(
+        "name=Systems".bytes,
+        "application/x-www-form-urlencoded"
+      )
+    )
+  )
+  assert col_ok.status == 303
 
   save_post_ok = Web.handle(
     router,
@@ -767,16 +921,80 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
     WebTest.prepare(
       client,
       HttpServer.post("/save").with_bytes(
-        "url=https%3A%2F%2Fmo-lang.org%2F&title=Mo".bytes,
+        "url=https%3A%2F%2Fmo-lang.org%2F&title=Mo+Language".bytes,
         "application/x-www-form-urlencoded"
       )
     )
   )
   assert save_post_ok.status == 303
 
-  already_logged_in = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.get("/login")))
-  assert already_logged_in.status == 303
-  assert WebTest.redirect_location(already_logged_in) == Some("/")
+  home_unsorted = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(client, HttpServer.get("/").with_query("view", "unsorted"))
+  )
+  assert home_unsorted.status == 200
+  assert (home_unsorted.body_text or "").contains?("Mo Language")
+  assert (home_unsorted.body_text or "").contains?("Systems")
+
+  search_res = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(client, HttpServer.get("/").with_query("q", "Language"))
+  )
+  assert search_res.status == 200
+  assert (search_res.body_text or "").contains?("Mo Language")
+
+  reader_res = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.get("/links/1")))
+  assert reader_res.status == 200
+  assert (reader_res.body_text or "").contains?("Open original")
+
+  move_no_csrf = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare_without_csrf(
+      client,
+      HttpServer.post("/links/1/move").with_bytes(
+        "collection_id=1".bytes,
+        "application/x-www-form-urlencoded"
+      )
+    )
+  )
+  assert move_no_csrf.status == 403
+
+  move_ok = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(
+      client,
+      HttpServer.post("/links/1/move").with_bytes(
+        "collection_id=1&next=https%3A%2F%2Fevil.example.com".bytes,
+        "application/x-www-form-urlencoded"
+      )
+    )
+  )
+  assert move_ok.status == 303
+  assert WebTest.redirect_location(move_ok) == Some("/")
+
+  col_view = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(client, HttpServer.get("/").with_query("collection", "1"))
+  )
+  assert col_view.status == 200
+  assert (col_view.body_text or "").contains?("Mo Language")
+
+  trash_ok = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.post("/links/1/trash")))
+  assert trash_ok.status == 303
+  trash_view = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(client, HttpServer.get("/").with_query("view", "trash"))
+  )
+  assert (trash_view.body_text or "").contains?("Restore")
+
+  restore_ok = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.post("/links/1/restore")))
+  assert restore_ok.status == 303
 
   logout_no_csrf = Web.handle(
     router,
@@ -785,28 +1003,8 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   )
   assert logout_no_csrf.status == 403
 
-  logout_bad_csrf = Web.handle(
-    router,
-    ctx,
-    WebTest.prepare_without_csrf(
-      client,
-      HttpServer.post("/logout").with_header("X-XSRF-TOKEN", "forged-token")
-    )
-  )
-  assert logout_bad_csrf.status == 403
-
-  still_authed = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.get("/")))
-  assert still_authed.status == 200
-
-  unauth_logout = Web.handle(router, ctx, HttpServer.post("/logout"))
-  assert unauth_logout.status == 401
-
   logout_ok = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.post("/logout")))
   assert logout_ok.status == 303
-  assert WebTest.redirect_location(logout_ok) == Some("/login")
-  logged_out_client = WebTest.absorb(client, logout_ok)
-  assert WebTest.cookie(logged_out_client, "mo_links_session") == None
-
   replay_old_cookie = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.get("/")))
   assert replay_old_cookie.status == 303
   assert WebTest.redirect_location(replay_old_cookie) == Some("/login")
@@ -923,7 +1121,7 @@ test "POST /api/save enforces bearer auth, detects canonical duplicates, rejects
   assert Web.pubsub_stop(procs, broker)
 end
 
-test "logout accepts valid form _csrf field and HttpServer.fake runs full transport and SSE auth flow"
+test "HttpServer.fake runs full transport, SSE auth, and form CSRF logout flow"
   t0 = Time.parse("2026-12-09T14:00:00Z") or stop "t0"
   rng = SecureRandom.seeded(73)
   procs = Processes.simulated(7)

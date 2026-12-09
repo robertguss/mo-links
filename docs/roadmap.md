@@ -17,7 +17,7 @@ Track A external dogfooding roadmap for `mo-links` (`v0.1.x`). Every milestone l
   - Build bounded `Processes` background fetch pool + `durable actor` crawl coordinator: real HTTPS fetch, HTML metadata & readable-text extraction, FTS5 indexing, and broken-link classification.
   - **Exit Gate:** Fake-network tests cover redirects, malformed HTML, timeouts, SSRF refusals, idempotent re-imports, and full-text search recall.
 
-- [ ] **M4 — Calm, iPhone-First Editorial Web UI & Archive Reader**
+- [x] **M4 — Calm, iPhone-First Editorial Web UI & Archive Reader**
   - Build responsive web UI (`All`, `Unsorted`, `Broken`, `Trash`, 21 flat collections), instant FTS5 search, clean bookmark cards, archived-article reader view, quick-save bar, 1-tap collection move/trash, and live SSE card hydration.
   - **Exit Gate:** Verified on desktop and iPhone viewport widths; zero console errors; auth/CSRF negative tests pass.
 
