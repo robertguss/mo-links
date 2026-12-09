@@ -14,6 +14,10 @@ Every entry feeds directly into `robertguss/mo` Phase 7 prioritization.
 | `DF-006` | 2026-12-09 | CLI / Kits / Manifest | `P2` | `mo kit add` rejects multiple kit names and warns about `arvo-auth` even when installed; `mo.toml` rejects `src = "src"` and `mo check`/`mo test` require explicit file paths; `mo format` lacks `--check`. | Worked around (sequential kit add + explicit file paths + `--stdin` diff) |
 | `DF-007` | 2026-12-09 | Docs / CLI | `P2` | `mo doc <Module>` silently truncates at 12 symbols, `mo doc --help` has copy-pasted `mo test --list` text, built-in primitives like `HttpServer.open_fake` omit parameter names, and Reference §10.3 omits newer reserved modules (`Url`, etc.). | Worked around (`mo doc --list \| grep`, empirical probe, `LinkUrl`) |
 | `DF-008` | 2026-12-09 | Testing Ergonomics | `P3` | `E0098` forbids reusable test-fixture helper functions from constructing fake capabilities, and `mo test --only` rejects short function names without suggesting qualified IDs. | Worked around (construct fakes in each `test` block) |
+| `DF-009` | 2026-12-09 | Runtime / `mo serve` | `P1` | `mo serve --data DIR` roots `Sqlite` inside `DIR` but roots `Files` and `Command` in the entry `.mo` file's source folder, contradicting `--help` and breaking file access between `Sqlite` and `Files`/`Command`. | Worked around (guard `chmod` on `files.exists?` + `umask 077`) |
+| `DF-010` | 2026-12-09 | Runtime / JIT Perf | `P2` | `mo serve --engine jit` takes ~4.8s cold-start load-time Cranelift compilation on a 21-module app (~4.5k LOC), vs <0.5s on `--engine vm`. | Logged |
+| `DF-011` | 2026-12-09 | Stdlib / Docs | `P2` | `HttpServer.SseStream.write_event` omits parameter names in `mo doc`, `Web.pubsub_stop` (`Bool`) vs `Web.job_pool_stop` (`Unit`) disagree on return type, and `Actor.restart` bug text still names legacy `Simulation.restart`. | Worked around |
+| `DF-012` | 2026-12-09 | Compiler / Actors | `P3` | `E0101` rejects read-only actor `calls` handlers whose return type equals `state` (requiring a duplicate projection struct), and `mo serve --data DIR` fails if `DIR` doesn't exist yet instead of offering creation. | Worked around (`SyncStatus` struct) |
 
 ---
 
@@ -99,3 +103,26 @@ Every entry feeds directly into `robertguss/mo` Phase 7 prioritization.
 - **Impact:** Minor test boilerplate across multi-test files and extra `--list` lookups when filtering tests.
 - **Workaround:** Constructed fakes directly inside each `test` block and passed them as capability arguments into `make_test_context`.
 - **Proposed upstream Phase 7 fix:** Add a `test fn` helper form (callable only from `test`/`examples`/`promise` blocks, preserving fake isolation) and allow substring matching or "did you mean ...?" hints in `mo test --only`.
+
+### `DF-009` — `mo serve --data DIR` roots `Sqlite` in `DIR` but roots `Files` and `Command` in the source directory
+- **Observed:** Running `mo serve /tmp/p/probe.mo --data /tmp/p/data --port 0` showed `sqlite.open("db.sqlite")` creating `/tmp/p/data/db.sqlite`, while `files.exists?("db.sqlite")` returned `false` and `command.run("pwd", [], 5.seconds)` printed `/tmp/p` — contradicting `mo serve --help` (`--data DIR: data/root directory for server files, state, and SQLite`).
+- **Impact:** Under `mo serve`, `Files` and `Command` cannot see SQLite databases created inside `--data DIR` and inadvertently resolve relative paths against the application source directory.
+- **Workaround:** Guarded `chmod 600` in `Store.open_private_database` with `if files.exists?(path)` and run `mo serve` with `umask 077` (`UMask=0077` in systemd) so SQLite files are born `0600` atomically.
+- **Proposed upstream Phase 7 fix:** Confine `Files`, `ReadFiles`, `Command`, and `Sqlite` uniformly to `--data DIR` (or expose `--root` vs `--data` explicitly) in `mo serve`.
+
+### `DF-010` — Slow cold-start load-time Cranelift JIT (~4.8s) on a 21-module app
+- **Observed:** Starting `mo serve --engine jit src/main.mo --data ...` (21 modules, ~4.5k lines including `arvo-auth` + `arvo-web`) took `4819 ms` before `/health` responded, whereas `--engine vm` entered `main` in `< 500 ms`.
+- **Impact:** Sluggish cold restarts during development loops and short container/systemd healthcheck windows.
+- **Proposed upstream Phase 7 fix:** Parallelize per-function Cranelift compilation across cores, cache compiled objects by bytecode digest, or support tiered VM→JIT promotion for cold startup.
+
+### `DF-011` — Minor stdlib doc & API inconsistencies (`SseStream.write_event`, `Web.*_stop`, `Simulation.restart`)
+- **Observed:**
+  1. `mo doc HttpServer.SseStream.write_event` prints `fn(HttpServer.SseStream, Option(Text), Option(Text), Text)` without parameter names; empirical probing showed the order is `(event_name, event_id, data)`.
+  2. `Web.pubsub_stop` returns `Bool`, while `Web.job_pool_stop` returns `Unit` (even though `Web.job_pool_drain` returns `Bool`).
+  3. Calling `Actor.restart(coord)` on a live actor raises `bug: Simulation.restart needs a crashed or stopped service`, referencing the old `Simulation` module name instead of `Actor`.
+- **Proposed upstream Phase 7 fix:** Emit parameter names in `mo doc` for all `HttpServer.*` primitives, align `Web.*_stop` return types, and update the runtime panic text to `Actor.restart`.
+
+### `DF-012` — `E0101` blocks read-only actor `calls` returning `State`, and `mo serve --data` requires pre-created `DIR`
+- **Observed:** A read-only actor call `fn snapshot(state: SyncState, _now: Time) : SyncState` failed with `E0101: a service tool returns only its state` (treating it as an accidental timer signature), requiring a separate identical `SyncStatus` projection struct. Separately, `mo serve --data /nonexistent` errors with `E1409: No such file or directory`.
+- **Workaround:** Defined `SyncStatus` as a distinct read-only projection struct in `src/sync-coord.mo` and pre-created `--data` directory.
+- **Proposed upstream Phase 7 fix:** Allow an explicit read-only annotation (or distinguish timers purely by the `every` clause rather than return type equality) and consider a clearer hint or `--create-data` option for `mo serve --data`.

@@ -205,7 +205,9 @@ fn open_private_database(sqlite: Sqlite, files: Files, command: Command, path: T
 )
   db = try open_database(sqlite, path)
   return Ok(db) if path == ":memory:"
-  try chmod_private(command, path)
+  if files.exists?(path)
+    try chmod_private(command, path)
+  end
   for suffix in ["-wal", "-shm", "-journal"]
     sidecar = "#{path}#{suffix}"
     if files.exists?(sidecar)
@@ -905,7 +907,7 @@ end
 
 test "open_private_database enforces 0o600 permissions on db and wal sidecars"
   sql = Sqlite.fake()
-  files = Files.in_memory({"mo-links.sqlite-wal": "wal"})
+  files = Files.in_memory({"mo-links.sqlite": "", "mo-links.sqlite-wal": "wal"})
   cmd = Command.fake(
     Command.replies([
       (Command.spec("chmod", ["600", "mo-links.sqlite"]), Command.ok_output("")),
@@ -922,6 +924,11 @@ test "open_private_database enforces 0o600 permissions on db and wal sidecars"
       )
     ])
   )
-  assert open_private_database(sql, Files.in_memory({}), bad_cmd, "mo-links.sqlite") is
+  assert open_private_database(
+    sql,
+    Files.in_memory({"mo-links.sqlite": ""}),
+    bad_cmd,
+    "mo-links.sqlite"
+  ) is
     Error(PermissionsFailed(reason: _))
 end

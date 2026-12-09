@@ -202,7 +202,7 @@ test "bootstrap validates settings, starts event broker and archiver pool, and c
   case bootstrap(
     good_env,
     Sqlite.fake(),
-    Files.in_memory({}),
+    Files.in_memory({"links.sqlite": ""}),
     cmd_ok,
     Network.fake({}),
     clock,
