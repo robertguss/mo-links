@@ -1,5 +1,6 @@
 module Main
 use App
+use Auth
 use Command
 use HttpServer
 use OwnerAuth
@@ -48,6 +49,32 @@ fn auth_error_message(err: OwnerAuth.AuthConfigError) : Text
   end
 end
 
+fn bootstrap(
+  env: Env,
+  sqlite: Sqlite,
+  files: Files,
+  command: Command,
+  clock: Clock,
+  rng: SecureRandom
+) : Result((ServerSettings, App.AppContext), Text)
+  settings = try settings_from_env(env).map_error(fn(m) "mo-links config error: #{m}" end)
+  auth_cfg = try OwnerAuth.config_from_env(env).map_error(
+    fn(e) "mo-links auth config error: #{auth_error_message(e)}" end
+  )
+  db = try Store.open_private_database(sqlite, files, command, settings.db_path).map_error(
+    fn(e) "mo-links database open error: #{e.to_text}" end
+  )
+  try Store.init_schema(db, clock).map_error(fn(e) "mo-links schema init error: #{e.to_text}" end)
+  ctx = App.AppContext(
+    sqlite: sqlite,
+    db_path: settings.db_path,
+    clock: clock,
+    rng: rng,
+    auth: auth_cfg
+  )
+  Ok((settings, ctx))
+end
+
 fn main(
   env: Env,
   sqlite: Sqlite,
@@ -59,41 +86,13 @@ fn main(
   processes: Processes,
   console: Console
 )
-  settings = case settings_from_env(env)
-    Ok(s): s
+  (settings, ctx) = case bootstrap(env, sqlite, files, command, clock, rng)
+    Ok(pair): pair
     Error(msg):
-      console.error("mo-links config error: #{msg}")
+      console.error(msg)
       return Unit
   end
 
-  auth_cfg = case OwnerAuth.config_from_env(env)
-    Ok(c): c
-    Error(e):
-      console.error("mo-links auth config error: #{auth_error_message(e)}")
-      return Unit
-  end
-
-  db = case Store.open_private_database(sqlite, files, command, settings.db_path)
-    Ok(d): d
-    Error(e):
-      console.error("mo-links database open error: #{e.to_text}")
-      return Unit
-  end
-
-  case Store.init_schema(db, clock)
-    Ok(_): Unit
-    Error(e):
-      console.error("mo-links schema init error: #{e.to_text}")
-      return Unit
-  end
-
-  ctx = App.AppContext(
-    sqlite: sqlite,
-    db_path: settings.db_path,
-    clock: clock,
-    rng: rng,
-    auth: auth_cfg
-  )
   router = App.build_router()
   confined_http = http.allow_bind(settings.host, settings.port)
   cfg = HttpServer.config(settings.host, settings.port)
@@ -112,34 +111,73 @@ fn main(
   end
 end
 
-test "settings_from_env defaults and main reports missing required auth env cleanly"
-  defaults = case settings_from_env(Env.of({}))
-    Ok(s): s
-    Error(_): stop "expected defaults"
+test "bootstrap validates settings, initializes private DB and schema, and fails closed on errors"
+  t0 = Time.parse("2026-12-09T15:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+  rng = SecureRandom.seeded(9)
+  pw_hash = case Auth.hash_password(rng, "boot-pass")
+    Ok(h): h
+    Error(_): stop "hash failed"
   end
-  assert defaults.db_path == "mo-links.sqlite"
-  assert defaults.host == "127.0.0.1"
-  assert defaults.port == 8080
 
-  custom = case settings_from_env(
-    Env.of({"MO_LINKS_DB_PATH": "data.sqlite", "MO_LINKS_HOST": "0.0.0.0", "MO_LINKS_PORT": "9090"})
+  bad_port_env = Env.of({"MO_LINKS_PORT": "99999"})
+  case bootstrap(
+    bad_port_env,
+    Sqlite.fake(),
+    Files.in_memory({}),
+    Command.fake(Command.replies([])),
+    clock,
+    rng
   )
-    Ok(s): s
-    Error(_): stop "expected custom"
+    Error(msg): assert msg == "mo-links config error: MO_LINKS_PORT must be between 1 and 65535"
+    Ok(_): assert false
   end
-  assert custom.db_path == "data.sqlite"
-  assert custom.host == "0.0.0.0"
-  assert custom.port == 9090
+
+  weak_secret_env = Env.of({
+    "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
+    "MO_LINKS_SESSION_SECRET": "short"
+  })
+  case bootstrap(
+    weak_secret_env,
+    Sqlite.fake(),
+    Files.in_memory({}),
+    Command.fake(Command.replies([])),
+    clock,
+    rng
+  )
+    Error(msg): assert msg ==
+      "mo-links auth config error: MO_LINKS_SESSION_SECRET must be at least 16 bytes"
+    Ok(_): assert false
+  end
+
+  good_env = Env.of({
+    "MO_LINKS_DB_PATH": "links.sqlite",
+    "MO_LINKS_HOST": "127.0.0.1",
+    "MO_LINKS_PORT": "9090",
+    "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
+    "MO_LINKS_SESSION_SECRET": "strong-bootstrap-session-secret-32b"
+  })
+  cmd_ok = Command.fake(
+    Command.replies([(Command.spec("chmod", ["600", "links.sqlite"]), Command.ok_output(""))])
+  )
+  case bootstrap(good_env, Sqlite.fake(), Files.in_memory({}), cmd_ok, clock, rng)
+    Ok((settings, ctx)):
+      assert settings.db_path == "links.sqlite"
+      assert settings.host == "127.0.0.1"
+      assert settings.port == 9090
+      health = Web.handle(App.build_router(), ctx, HttpServer.get("/health"))
+      assert health.status == 200
+    Error(_): stop "expected bootstrap Ok"
+  end
 
   console = Console.fake()
-  t0 = Time.parse("2026-12-09T15:00:00Z") or stop "t0"
   main(
     Env.of({}),
     Sqlite.fake(),
     Files.in_memory({}),
     Command.fake(Command.replies([])),
-    Clock.fixed(t0),
-    SecureRandom.seeded(1),
+    clock,
+    rng,
     HttpServer.fake(),
     Processes.simulated(1),
     console
