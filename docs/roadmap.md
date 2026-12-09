@@ -21,7 +21,7 @@ Track A external dogfooding roadmap for `mo-links` (`v0.1.x`). Every milestone l
   - Build responsive web UI (`All`, `Unsorted`, `Broken`, `Trash`, 21 flat collections), instant FTS5 search, clean bookmark cards, archived-article reader view, quick-save bar, 1-tap collection move/trash, and live SSE card hydration.
   - **Exit Gate:** Verified on desktop and iPhone viewport widths; zero console errors; auth/CSRF negative tests pass.
 
-- [ ] **M5 — Built-In Authenticated `/mcp` Server & Agent Triage**
+- [x] **M5 — Built-In Authenticated `/mcp` Server & Agent Triage**
   - Expose `/mcp` tools (`search_links`, `get_link`, `list_collections`, `save_link`, `move_link`, `list_unsorted`) with bearer auth and schema validation.
   - **Exit Gate:** Integration tests exercise every MCP tool including agent-driven triage of `Unsorted` items into existing collections.
 

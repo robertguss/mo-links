@@ -7,6 +7,8 @@ use Form
 use HttpServer
 use Json
 use LinkUrl
+use Mcp
+use McpTools
 use OwnerAuth
 use Process
 use Raindrop
@@ -730,6 +732,21 @@ fn handle_sync_status(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   end
 end
 
+fn handle_mcp(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  if not OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
+    return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
+  end
+  mctx = McpTools.McpContext(
+    sqlite: ctx.sqlite,
+    db_path: ctx.db_path,
+    clock: ctx.clock,
+    events: ctx.events,
+    archiver: ctx.archiver
+  )
+  handler = Mcp.http_handler(McpTools.build_server())
+  handler(mctx, wctx)
+end
+
 fn handle_events_sse(ctx: AppContext, _wctx: Web.Context, stream: HttpServer.SseStream) : Unit
   case ctx.events
     Some(broker): Events.stream_events(ctx.processes, broker, stream, None, 15.seconds)
@@ -757,7 +774,7 @@ fn build_router() : Web.Router(AppContext)
     ).post("/links/:id/restore", handle_link_restore).post(
       "/collections",
       handle_collections_create
-    ).sse("/events", handle_events_sse).get("/", handle_home)
+    ).post("/mcp", handle_mcp).sse("/events", handle_events_sse).get("/", handle_home)
 end
 
 fn must_ok_app(res: Result(A, B)) : A
@@ -1244,4 +1261,73 @@ test "HttpServer.fake runs full transport, SSE auth, and form CSRF logout flow"
   assert st_after == 401
 
   assert HttpServer.shutdown(procs, srv, 5.seconds)
+end
+
+test "POST /mcp enforces bearer auth and runs MCP tools over HTTP"
+  t0 = Time.parse("2026-12-09T19:30:00Z") or stop "t0"
+  rng = SecureRandom.seeded(91)
+  procs = Processes.simulated(91)
+  pw_hash = must_ok_app(Auth.hash_password(rng, "test-owner-passphrase"))
+  env = Env.of({
+    "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
+    "MO_LINKS_SESSION_SECRET": "test-session-secret-at-least-32-bytes-long",
+    "MO_LINKS_API_TOKEN": "mcp_secret_token_456"
+  })
+  ctx = make_test_context(
+    Sqlite.fake(),
+    Network.fake({}),
+    Clock.fixed(t0),
+    rng,
+    procs,
+    None,
+    None,
+    None,
+    env,
+    "app-mcp.sqlite"
+  )
+  router = build_router()
+
+  unauth = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}".bytes,
+      "application/json"
+    )
+  )
+  assert unauth.status == 401
+
+  bad_tok = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/mcp").with_bearer("wrong").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}".bytes,
+      "application/json"
+    )
+  )
+  assert bad_tok.status == 401
+
+  ok_list = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/mcp").with_bearer("mcp_secret_token_456").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}".bytes,
+      "application/json"
+    )
+  )
+  assert ok_list.status == 200
+  assert (ok_list.body_text or "").contains?("\"search_links\"")
+  assert (ok_list.body_text or "").contains?("\"move_link\"")
+
+  ok_save = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/mcp").with_bearer("mcp_secret_token_456").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"save_link\",\"arguments\":{\"url\":\"https://example.com/mcp-saved\",\"title\":\"MCP Link\"}}}"
+        .bytes,
+      "application/json"
+    )
+  )
+  assert ok_save.status == 200
+  assert (ok_save.body_text or "").contains?("\"created\":true")
 end
