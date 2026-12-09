@@ -1,0 +1,19 @@
+# Local runtime data & secrets
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+data/
+.env
+.env.*
+secrets/
+
+# Build & temporary artifacts
+build/
+dist/
+tmp/
+*.bc
+*.motrace
+*.profraw
+*.profdata
+.DS_Store
