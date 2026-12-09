@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>mo-links Saver Options</title>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; max-width: 440px; margin: 2rem auto; padding: 0 1rem; color: #1c1917; background: #fafaf9; }
+    h1 { font-size: 1.25rem; margin-bottom: 1rem; }
+    label { display: block; font-size: 0.875rem; font-weight: 600; margin-top: 1rem; }
+    input { width: 100%; box-sizing: border-box; padding: 0.5rem 0.625rem; margin-top: 0.25rem; border: 1px solid #d6d3d1; border-radius: 6px; font-size: 0.9rem; }
+    button { margin-top: 1.25rem; padding: 0.55rem 1rem; border: 0; border-radius: 6px; background: #1c1917; color: #fafaf9; font-weight: 600; cursor: pointer; }
+    #status { margin-top: 0.75rem; font-size: 0.875rem; color: #166534; min-height: 1.25rem; }
+  </style>
+</head>
+<body>
+  <h1>mo-links Saver</h1>
+  <form id="settings">
+    <label for="serverUrl">Server URL</label>
+    <input id="serverUrl" type="url" placeholder="https://mo-links.exe.xyz" required>
+    <label for="apiToken">Bearer API Token</label>
+    <input id="apiToken" type="password" autocomplete="off" required>
+    <button type="submit">Save Settings</button>
+  </form>
+  <p id="status" role="status"></p>
+  <script src="options.js"></script>
+</body>
+</html>

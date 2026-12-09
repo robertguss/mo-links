@@ -7,7 +7,7 @@ Track A external dogfooding roadmap for `mo-links` (`v0.1.x`). Every milestone l
   - Implement SQLite schema (`collections`, `links`, `links_fts` FTS5) + URL canonicalization + SSRF guard + `arvo-auth` single-owner login.
   - **Exit Gate:** `mo check` and `mo test` pass with zero-socket `Sqlite.fake` + `HttpServer.fake` tests; initial bootstrap friction logged in `DOGFOOD_LOG.md`.
 
-- [ ] **M2 — 1-Tap Save API, iPhone Shortcut & Desktop Browser Savers**
+- [x] **M2 — 1-Tap Save API, iPhone Shortcut & Desktop Browser Savers**
   - Implement bearer-authenticated `POST /api/save` (`< 50 ms` immediate save to `Unsorted`, duplicate detection, SSE broadcast).
   - Build the unpacked Chromium MV3 extension (`extension/`) for Chrome/Arc/Brave, universal Safari bookmarklet, and documented 3-step iOS Share Sheet Apple Shortcut setup guide.
   - **Exit Gate:** End-to-end tests prove duplicate handling, bearer auth refusal on bad tokens, and `< 50 ms` save response; extension loads cleanly in Chromium.

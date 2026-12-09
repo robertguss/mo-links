@@ -1,11 +1,14 @@
 module App
-expose AppContext(..), build_router
+expose AppContext(..), SaveResponse(..), build_router
 use Auth
+use Events
 use Form
 use HttpServer
 use Inertia
 use Json
+use LinkUrl
 use OwnerAuth
+use Process
 use Session
 use Store
 use Web
@@ -16,6 +19,8 @@ struct AppContext
   db_path: Text
   clock: Clock
   rng: SecureRandom
+  processes: Processes
+  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent)))
   auth: OwnerAuth.OwnerConfig
 end
 
@@ -31,6 +36,19 @@ end
 
 struct LoginPayload
   password: Text
+end
+
+struct SaveRequest
+  url: Text
+  title: Option(Text)
+  excerpt: Option(Text)
+  cover_url: Option(Text)
+end
+
+struct SaveResponse
+  created: Bool
+  duplicate: Bool
+  link: Store.Bookmark
 end
 
 fn wants_json?(req: HttpServer.Request) : Bool
@@ -50,6 +68,23 @@ fn security_headers(
   ).with_header("Referrer-Policy", "same-origin").with_header("Cache-Control", "no-store")
 end
 
+fn sse_auth_gate(
+  ctx: AppContext,
+  wctx: Web.Context,
+  next: fn(AppContext, Web.Context) : HttpServer.Response
+) : HttpServer.Response
+  if wctx.request.path == "/events"
+    if not OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
+      case load_session_for_request(ctx, wctx.request)
+        Ok((_, Some(_))): Unit
+        Ok((_, None)): return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
+        Error(res): return res
+      end
+    end
+  end
+  next(ctx, wctx)
+end
+
 fn login_page_html(error_message: Option(Text)) : Text
   err_block = case error_message
     Some(msg): "<p role=\"alert\">#{Inertia.escape_html(msg)}</p>"
@@ -60,7 +95,41 @@ end
 
 fn home_page_html(collection_count: Int, unsorted_count: Int, csrf_token: Text) : Text
   escaped_csrf = Inertia.escape_html(csrf_token)
-  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>mo-links</title></head><body><main><h1>mo-links</h1><p>Collections: #{collection_count} | Unsorted: #{unsorted_count}</p><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"_csrf\" value=\"#{escaped_csrf}\"><button type=\"submit\">Sign out</button></form></main></body></html>"
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>mo-links</title></head><body><main><h1>mo-links</h1><p>Collections: #{collection_count} | Unsorted: #{unsorted_count}</p><nav><a href=\"/settings\">Settings &amp; Savers</a></nav><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"_csrf\" value=\"#{escaped_csrf}\"><button type=\"submit\">Sign out</button></form></main></body></html>"
+end
+
+fn save_page_html(url: Text, title: Text, csrf_token: Text, notice: Option(Text)) : Text
+  banner = case notice
+    Some(msg): "<p role=\"status\">#{Inertia.escape_html(msg)}</p>"
+    None: ""
+  end
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Save link — mo-links</title></head><body><main><h1>Save to Unsorted</h1>#{banner}<form method=\"post\" action=\"/save\"><input type=\"hidden\" name=\"_csrf\" value=\"#{Inertia
+    .escape_html(csrf_token)}\"><label for=\"url\">URL</label><input id=\"url\" name=\"url\" type=\"url\" value=\"#{Inertia
+    .escape_html(url)}\" required><label for=\"title\">Title</label><input id=\"title\" name=\"title\" type=\"text\" value=\"#{Inertia
+    .escape_html(title)}\"><button type=\"submit\">Save</button></form><p><a href=\"/\">Back to library</a></p></main></body></html>"
+end
+
+fn request_origin(req: HttpServer.Request, secure?: Bool) : Text
+  scheme = case req.header("X-Forwarded-Proto")
+    Some(proto):
+      p = proto.trim.ascii_lowercase
+      if p == "http" or p == "https": p else: if secure?: "https" else: "http"
+    None: if secure?: "https" else: "http"
+  end
+  host = (req.header("Host") or "127.0.0.1:8080").trim
+  "#{scheme}://#{host}"
+end
+
+fn bookmarklet_href(origin: Text) : Text
+  "javascript:void(window.open('#{origin}/save?url='+encodeURIComponent(location.href)+'&title='+encodeURIComponent(document.title),'mo_links_save','width=480,height=420'))"
+end
+
+fn settings_page_html(origin: Text, csrf_token: Text) : Text
+  href = Inertia.escape_html(bookmarklet_href(origin))
+  api_endpoint = Inertia.escape_html("#{origin}/api/save")
+  escaped_csrf = Inertia.escape_html(csrf_token)
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Settings — mo-links</title></head><body><main><h1>Savers &amp; Settings</h1><section><h2>Safari Bookmarklet</h2><p>Drag this button to your bookmarks bar (uses your signed-in session; no API token embedded):</p><p><a href=\"#{href}\">Save to mo-links</a></p></section><section><h2>iPhone Share Sheet Shortcut</h2><ol><li>Create a Shortcut accepting URLs from the Share Sheet.</li><li>Add Get Contents of URL: POST <code>#{api_endpoint}</code> with header <code>Authorization: Bearer &lt;MO_LINKS_API_TOKEN&gt;</code> and JSON body <code>{\"url\": Shortcut Input}</code>.</li><li>Add Show Notification displaying <code>Saved to mo-links</code>.</li></ol></section><section><h2>Chromium Extension</h2><p>Load unpacked folder <code>extension/</code> in Chrome, Arc, or Brave, open Extension Options, set server URL <code>#{Inertia
+    .escape_html(origin)}</code> and your bearer token, then press Alt+Shift+S or click the toolbar icon.</p></section><form method=\"post\" action=\"/logout\"><input type=\"hidden\" name=\"_csrf\" value=\"#{escaped_csrf}\"><button type=\"submit\">Sign out</button></form><p><a href=\"/\">Back to library</a></p></main></body></html>"
 end
 
 fn unauthorized_response(req: HttpServer.Request) : HttpServer.Response
@@ -90,6 +159,42 @@ fn extract_form_csrf(req: HttpServer.Request) : Option(Text)
   case Form.parse_urlencoded(req)
     Ok(fields): Form.field(fields, "_csrf")
     Error(_): None
+  end
+end
+
+fn parse_save_request(req: HttpServer.Request) : Result(SaveRequest, Text)
+  ct = (req.header("Content-Type") or "").ascii_lowercase
+  if ct.starts_with?("application/json")
+    case Json.decode[SaveRequest](req.body)
+      Ok(payload): Ok(payload)
+      Error(_): Error("invalid json body; expected {\"url\": \"https://...\"}")
+    end
+  else
+    case Form.parse_urlencoded(req)
+      Ok(fields):
+        raw_url = try Form.field(fields, "url").or_fail("missing url field")
+        Ok(
+          SaveRequest(
+            url: raw_url,
+            title: Form.field(fields, "title"),
+            excerpt: Form.field(fields, "excerpt"),
+            cover_url: Form.field(fields, "cover_url")
+          )
+        )
+      Error(_): Error("unsupported content type; use application/json or form-urlencoded")
+    end
+  end
+end
+
+fn url_error_text(err: LinkUrl.UrlError) : Text
+  case err
+    LinkUrl.EmptyUrl: "url must not be empty"
+    LinkUrl.MalformedUrl: "url is malformed"
+    LinkUrl.UnsupportedScheme(scheme: s): "unsupported url scheme: #{s}"
+    LinkUrl.CredentialsNotAllowed: "credentials in url are not allowed"
+    LinkUrl.MalformedHost(host: _): "url host is malformed"
+    LinkUrl.InvalidPort: "url port is invalid"
+    LinkUrl.PrivateOrLocalHost(host: _): "private or local host is not allowed"
   end
 end
 
@@ -190,11 +295,146 @@ fn handle_home(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   HttpServer.html(200, home_page_html(cols.size, unsorted.size, sess.csrf_token))
 end
 
+fn handle_settings_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (_, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  sess = case maybe_sess
+    Some(s): s
+    None: return unauthorized_response(wctx.request)
+  end
+  origin = request_origin(wctx.request, ctx.auth.session_config.secure?)
+  HttpServer.html(200, settings_page_html(origin, sess.csrf_token))
+end
+
+fn handle_save_get(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (_, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  sess = case maybe_sess
+    Some(s): s
+    None: return unauthorized_response(wctx.request)
+  end
+  prefill_url = wctx.request.query_param("url") or ""
+  prefill_title = wctx.request.query_param("title") or ""
+  HttpServer.html(200, save_page_html(prefill_url, prefill_title, sess.csrf_token, None))
+end
+
+fn handle_save_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  (db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+    Ok(v): v
+    Error(res): return res
+  end
+  sess = case maybe_sess
+    Some(s): s
+    None: return unauthorized_response(wctx.request)
+  end
+  form_csrf = extract_form_csrf(wctx.request)
+  if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
+    return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
+  end
+  payload = case parse_save_request(wctx.request)
+    Ok(p): p
+    Error(msg): return HttpServer.html(400, save_page_html("", "", sess.csrf_token, Some(msg)))
+  end
+  case Store.save_unsorted(
+    db,
+    ctx.clock,
+    payload.url,
+    payload.title or "",
+    payload.excerpt or "",
+    payload.cover_url or ""
+  )
+    Ok(Store.Created(link: saved)):
+      Events.publish(ctx.events, Events.from_bookmark("link_saved", saved))
+      HttpServer.redirect_see_other("/")
+    Ok(Store.Duplicate(link: existing)): HttpServer.html(
+      200,
+      save_page_html(
+        existing.url,
+        existing.title,
+        sess.csrf_token,
+        Some("Already saved in your library.")
+      )
+    )
+    Error(Store.InvalidUrl(e)): HttpServer.html(
+      400,
+      save_page_html(payload.url, payload.title or "", sess.csrf_token, Some(url_error_text(e)))
+    )
+    Error(_): HttpServer.json_status(500, ErrorPayload(error: "save failed"))
+  end
+end
+
+fn handle_api_save(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  db = if OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
+    case Store.open_database(ctx.sqlite, ctx.db_path)
+      Ok(d): d
+      Error(_): return HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
+    end
+  else
+    (sess_db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+      Ok(v): v
+      Error(res): return res
+    end
+    sess = case maybe_sess
+      Some(s): s
+      None: return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
+    end
+    form_csrf = extract_form_csrf(wctx.request)
+    if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
+      return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
+    end
+    sess_db
+  end
+
+  payload = case parse_save_request(wctx.request)
+    Ok(p): p
+    Error(msg): return HttpServer.json_status(400, ErrorPayload(error: msg))
+  end
+
+  case Store.save_unsorted(
+    db,
+    ctx.clock,
+    payload.url,
+    payload.title or "",
+    payload.excerpt or "",
+    payload.cover_url or ""
+  )
+    Ok(Store.Created(link: saved)):
+      Events.publish(ctx.events, Events.from_bookmark("link_saved", saved))
+      HttpServer.json_status(201, SaveResponse(created: true, duplicate: false, link: saved))
+    Ok(Store.Duplicate(link: existing)): HttpServer.json_status(
+      200,
+      SaveResponse(created: false, duplicate: true, link: existing)
+    )
+    Error(Store.InvalidUrl(e)): HttpServer.json_status(400, ErrorPayload(error: url_error_text(e)))
+    Error(_): HttpServer.json_status(500, ErrorPayload(error: "save failed"))
+  end
+end
+
+fn handle_events_sse(ctx: AppContext, _wctx: Web.Context, stream: HttpServer.SseStream) : Unit
+  case ctx.events
+    Some(broker): Events.stream_events(ctx.processes, broker, stream, None, 15.seconds)
+    None:
+      _ = case stream.write_event(Some("connected"), None, "{\"status\":\"ok\"}")
+        Ok(_): Unit
+        Error(_): Unit
+      end
+      stream.close
+  end
+end
+
 fn build_router() : Web.Router(AppContext)
-  Web.new[AppContext]().wrap(security_headers).get("/health", handle_health).get(
+  Web.new[AppContext]().wrap(security_headers).wrap(sse_auth_gate).get("/health", handle_health).get(
     "/login",
     handle_login_get
-  ).post("/login", handle_login_post).post("/logout", handle_logout_post).get("/", handle_home)
+  ).post("/login", handle_login_post).post("/logout", handle_logout_post).get(
+    "/settings",
+    handle_settings_get
+  ).get("/save", handle_save_get).post("/save", handle_save_post).post("/api/save", handle_api_save)
+    .sse("/events", handle_events_sse).get("/", handle_home)
 end
 
 fn must_ok_app(res: Result(A, B)) : A
@@ -204,11 +444,27 @@ fn must_ok_app(res: Result(A, B)) : A
   end
 end
 
-fn make_test_context(sql: Sqlite, clock: Clock, rng: SecureRandom, env: Env, db_path: Text) : AppContext
+fn make_test_context(
+  sql: Sqlite,
+  clock: Clock,
+  rng: SecureRandom,
+  procs: Processes,
+  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent))),
+  env: Env,
+  db_path: Text
+) : AppContext
   db = must_ok_app(Store.open_database(sql, db_path))
   _init = must_ok_app(Store.init_schema(db, clock))
   cfg = must_ok_app(OwnerAuth.config_from_env(env))
-  AppContext(sqlite: sql, db_path: db_path, clock: clock, rng: rng, auth: cfg)
+  AppContext(
+    sqlite: sql,
+    db_path: db_path,
+    clock: clock,
+    rng: rng,
+    processes: procs,
+    events: events,
+    auth: cfg
+  )
 end
 
 fn header_values(headers: List((Text, Text)), name: Text) : List(Text)
@@ -230,13 +486,22 @@ end
 test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refusal, and logout revocation"
   t0 = Time.parse("2026-12-09T14:00:00Z") or stop "t0"
   rng = SecureRandom.seeded(41)
+  procs = Processes.simulated(41)
   pw_hash = must_ok_app(Auth.hash_password(rng, "test-owner-passphrase"))
   env = Env.of({
     "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
     "MO_LINKS_SESSION_SECRET": "test-session-secret-at-least-32-bytes-long",
     "MO_LINKS_API_TOKEN": "test_api_bearer_token"
   })
-  ctx = make_test_context(Sqlite.fake(), Clock.fixed(t0), rng, env, "app-routes.sqlite")
+  ctx = make_test_context(
+    Sqlite.fake(),
+    Clock.fixed(t0),
+    rng,
+    procs,
+    None,
+    env,
+    "app-routes.sqlite"
+  )
   router = build_router()
 
   health = Web.handle(router, ctx, HttpServer.get("/health"))
@@ -306,6 +571,54 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   assert home.status == 200
   assert (home.body_text or "").contains?("Collections: 0 | Unsorted: 0")
 
+  settings = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(client, HttpServer.get("/settings").with_header("Host", "links.example.com"))
+  )
+  assert settings.status == 200
+  settings_html = settings.body_text or ""
+  assert settings_html.contains?("https://links.example.com/save?url=")
+  assert settings_html.contains?("https://links.example.com/api/save")
+  assert not settings_html.contains?("test_api_bearer_token")
+
+  save_get = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(
+      client,
+      HttpServer.get("/save").with_query("url", "https://mo-lang.org/").with_query("title", "Mo")
+    )
+  )
+  assert save_get.status == 200
+  assert (save_get.body_text or "").contains?("https://mo-lang.org/")
+
+  save_post_no_csrf = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare_without_csrf(
+      client,
+      HttpServer.post("/save").with_bytes(
+        "url=https%3A%2F%2Fmo-lang.org%2F&title=Mo".bytes,
+        "application/x-www-form-urlencoded"
+      )
+    )
+  )
+  assert save_post_no_csrf.status == 403
+
+  save_post_ok = Web.handle(
+    router,
+    ctx,
+    WebTest.prepare(
+      client,
+      HttpServer.post("/save").with_bytes(
+        "url=https%3A%2F%2Fmo-lang.org%2F&title=Mo".bytes,
+        "application/x-www-form-urlencoded"
+      )
+    )
+  )
+  assert save_post_ok.status == 303
+
   already_logged_in = Web.handle(router, ctx, WebTest.prepare(client, HttpServer.get("/login")))
   assert already_logged_in.status == 303
   assert WebTest.redirect_location(already_logged_in) == Some("/")
@@ -344,19 +657,135 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   assert WebTest.redirect_location(replay_old_cookie) == Some("/login")
 end
 
-test "logout accepts valid form _csrf field and HttpServer.fake runs full transport flow"
+test "POST /api/save enforces bearer auth, detects canonical duplicates, rejects bad URLs, and broadcasts SSE events"
+  t0 = Time.parse("2026-12-09T14:30:00Z") or stop "t0"
+  rng = SecureRandom.seeded(83)
+  procs = Processes.simulated(83)
+  broker = must_ok_app(Events.start_broker(procs))
+  pw_hash = must_ok_app(Auth.hash_password(rng, "test-owner-passphrase"))
+  env = Env.of({
+    "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
+    "MO_LINKS_SESSION_SECRET": "test-session-secret-at-least-32-bytes-long",
+    "MO_LINKS_API_TOKEN": "tok_api_secret_98765"
+  })
+  ctx = make_test_context(
+    Sqlite.fake(),
+    Clock.fixed(t0),
+    rng,
+    procs,
+    Some(broker),
+    env,
+    "api-save.sqlite"
+  )
+  router = build_router()
+
+  no_auth = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/api/save").with_bytes(
+      "{\"url\":\"https://example.com/a\"}".bytes,
+      "application/json"
+    )
+  )
+  assert no_auth.status == 401
+
+  wrong_token = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/api/save").with_bearer("tok_wrong").with_bytes(
+      "{\"url\":\"https://example.com/a\"}".bytes,
+      "application/json"
+    )
+  )
+  assert wrong_token.status == 401
+
+  bad_scheme = Web.handle(
+    router,
+    ctx,
+    HttpServer.post("/api/save").with_bearer("tok_api_secret_98765").with_bytes(
+      "{\"url\":\"file:///etc/passwd\"}".bytes,
+      "application/json"
+    )
+  )
+  assert bad_scheme.status == 400
+
+  received_ev = must_ok_app(
+    Process.with_mailbox[Events.LinkEvent, Option(Events.LinkEvent)](
+      procs,
+      8,
+      fn(pid, mb)
+        _sub = must_ok_app(Web.pubsub_subscribe(procs, broker, Events.links_topic, pid))
+        created = Web.handle(
+          router,
+          ctx,
+          HttpServer.post("/api/save").with_bearer("tok_api_secret_98765").with_bytes(
+            "{\"url\":\"HTTPS://Example.COM:443/article/?utm_source=ios#top\",\"title\":\"Great Read\"}"
+              .bytes,
+            "application/json"
+          )
+        )
+        assert created.status == 201
+        parsed = must_ok_app(Json.decode[SaveResponse](created.body))
+        assert parsed.created and not parsed.duplicate
+        assert parsed.link.canonical_url == "https://example.com/article"
+        assert parsed.link.collection_id == None
+
+        dup = Web.handle(
+          router,
+          ctx,
+          HttpServer.post("/api/save").with_bearer("tok_api_secret_98765").with_bytes(
+            "{\"url\":\"https://example.com/article?fbclid=abc\"}".bytes,
+            "application/json"
+          )
+        )
+        assert dup.status == 200
+        dup_parsed = must_ok_app(Json.decode[SaveResponse](dup.body))
+        assert not dup_parsed.created and dup_parsed.duplicate
+        assert dup_parsed.link.id == parsed.link.id
+
+        got = case mb.receive(1.second)
+          Ok(ev): Some(ev)
+          Error(_): None
+        end
+        _unsub = case Web.pubsub_unsubscribe(broker, Events.links_topic, pid)
+          Ok(_): Unit
+          Error(_): Unit
+        end
+        got
+      end
+    )
+  )
+  case received_ev
+    Some(ev):
+      assert ev.kind == "link_saved"
+      assert ev.canonical_url == "https://example.com/article"
+      assert ev.title == "Great Read"
+    None: assert false
+  end
+  assert Web.pubsub_stop(procs, broker)
+end
+
+test "logout accepts valid form _csrf field and HttpServer.fake runs full transport and SSE auth flow"
   t0 = Time.parse("2026-12-09T14:00:00Z") or stop "t0"
   rng = SecureRandom.seeded(73)
+  procs = Processes.simulated(7)
   pw_hash = must_ok_app(Auth.hash_password(rng, "test-owner-passphrase"))
   env = Env.of({
     "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
     "MO_LINKS_SESSION_SECRET": "test-session-secret-at-least-32-bytes-long",
     "MO_LINKS_API_TOKEN": "test_api_bearer_token"
   })
-  ctx = make_test_context(Sqlite.fake(), Clock.fixed(t0), rng, env, "app-transport.sqlite")
+  ctx = make_test_context(
+    Sqlite.fake(),
+    Clock.fixed(t0),
+    rng,
+    procs,
+    None,
+    env,
+    "app-transport.sqlite"
+  )
   router = build_router()
   http = HttpServer.fake()
-  procs = Processes.simulated(7)
 
   (port, srv) = must_ok_app(Web.start(router, ctx, http, procs, HttpServer.config("127.0.0.1", 0)))
 
@@ -366,6 +795,27 @@ test "logout accepts valid form _csrf field and HttpServer.fake runs full transp
   body_health = must_ok_app(HttpServer.read_all_chunks(r_health, 5.seconds)).decode_utf8 or ""
   assert st_health == 200
   assert body_health.contains?("\"service\":\"mo-links\"")
+
+  (st_sse_unauth, _, r_sse_unauth) = must_ok_app(
+    http.open_fake(port, "GET", "/events", [], [], Bytes.empty, 5.seconds)
+  )
+  _ = must_ok_app(HttpServer.read_all_chunks(r_sse_unauth, 5.seconds))
+  assert st_sse_unauth == 401
+
+  (st_sse_ok, _, r_sse_ok) = must_ok_app(
+    http.open_fake(
+      port,
+      "GET",
+      "/events",
+      [],
+      [("Authorization", "Bearer test_api_bearer_token")],
+      Bytes.empty,
+      5.seconds
+    )
+  )
+  sse_body = must_ok_app(HttpServer.read_all_chunks(r_sse_ok, 5.seconds)).decode_utf8 or ""
+  assert st_sse_ok == 200
+  assert sse_body.contains?("event: connected")
 
   (st_login, hdrs_login, r_login) = must_ok_app(
     http.open_fake(

@@ -2,6 +2,7 @@ module Main
 use App
 use Auth
 use Command
+use Events
 use HttpServer
 use OwnerAuth
 use Store
@@ -55,7 +56,8 @@ fn bootstrap(
   files: Files,
   command: Command,
   clock: Clock,
-  rng: SecureRandom
+  rng: SecureRandom,
+  processes: Processes
 ) : Result((ServerSettings, App.AppContext), Text)
   settings = try settings_from_env(env).map_error(fn(m) "mo-links config error: #{m}" end)
   auth_cfg = try OwnerAuth.config_from_env(env).map_error(
@@ -65,11 +67,16 @@ fn bootstrap(
     fn(e) "mo-links database open error: #{e.to_text}" end
   )
   try Store.init_schema(db, clock).map_error(fn(e) "mo-links schema init error: #{e.to_text}" end)
+  broker = try Events.start_broker(processes).map_error(
+    fn(e) "mo-links event broker error: #{e.to_text}" end
+  )
   ctx = App.AppContext(
     sqlite: sqlite,
     db_path: settings.db_path,
     clock: clock,
     rng: rng,
+    processes: processes,
+    events: Some(broker),
     auth: auth_cfg
   )
   Ok((settings, ctx))
@@ -86,7 +93,7 @@ fn main(
   processes: Processes,
   console: Console
 )
-  (settings, ctx) = case bootstrap(env, sqlite, files, command, clock, rng)
+  (settings, ctx) = case bootstrap(env, sqlite, files, command, clock, rng, processes)
     Ok(pair): pair
     Error(msg):
       console.error(msg)
@@ -111,10 +118,11 @@ fn main(
   end
 end
 
-test "bootstrap validates settings, initializes private DB and schema, and fails closed on errors"
+test "bootstrap validates settings, initializes private DB, schema, and event broker"
   t0 = Time.parse("2026-12-09T15:00:00Z") or stop "t0"
   clock = Clock.fixed(t0)
   rng = SecureRandom.seeded(9)
+  procs = Processes.simulated(9)
   pw_hash = case Auth.hash_password(rng, "boot-pass")
     Ok(h): h
     Error(_): stop "hash failed"
@@ -127,7 +135,8 @@ test "bootstrap validates settings, initializes private DB and schema, and fails
     Files.in_memory({}),
     Command.fake(Command.replies([])),
     clock,
-    rng
+    rng,
+    procs
   )
     Error(msg): assert msg == "mo-links config error: MO_LINKS_PORT must be between 1 and 65535"
     Ok(_): assert false
@@ -143,7 +152,8 @@ test "bootstrap validates settings, initializes private DB and schema, and fails
     Files.in_memory({}),
     Command.fake(Command.replies([])),
     clock,
-    rng
+    rng,
+    procs
   )
     Error(msg): assert msg ==
       "mo-links auth config error: MO_LINKS_SESSION_SECRET must be at least 16 bytes"
@@ -160,13 +170,17 @@ test "bootstrap validates settings, initializes private DB and schema, and fails
   cmd_ok = Command.fake(
     Command.replies([(Command.spec("chmod", ["600", "links.sqlite"]), Command.ok_output(""))])
   )
-  case bootstrap(good_env, Sqlite.fake(), Files.in_memory({}), cmd_ok, clock, rng)
+  case bootstrap(good_env, Sqlite.fake(), Files.in_memory({}), cmd_ok, clock, rng, procs)
     Ok((settings, ctx)):
       assert settings.db_path == "links.sqlite"
       assert settings.host == "127.0.0.1"
       assert settings.port == 9090
       health = Web.handle(App.build_router(), ctx, HttpServer.get("/health"))
       assert health.status == 200
+      case ctx.events
+        Some(broker): assert Web.pubsub_stop(procs, broker)
+        None: assert false
+      end
     Error(_): stop "expected bootstrap Ok"
   end
 
@@ -179,7 +193,7 @@ test "bootstrap validates settings, initializes private DB and schema, and fails
     clock,
     rng,
     HttpServer.fake(),
-    Processes.simulated(1),
+    procs,
     console
   )
   assert console.printed_errors == [
