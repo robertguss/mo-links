@@ -25,8 +25,8 @@ Track A external dogfooding roadmap for `mo-links` (`v0.1.x`). Every milestone l
   - Expose `/mcp` tools (`search_links`, `get_link`, `list_collections`, `save_link`, `move_link`, `list_unsorted`) with bearer auth and schema validation.
   - **Exit Gate:** Integration tests exercise every MCP tool including agent-driven triage of `Unsorted` items into existing collections.
 
-- [ ] **M6 — Live `exe.dev` Deployment, Real 1,875-Link Import & `mo push` Evolution** *(3/4 sub-gates done; awaiting owner password + Raindrop token for live import)*
+- [x] **M6 — Live `exe.dev` Deployment, Real 1,875-Link Import & `mo push` Evolution**
   - [x] Deploy `mo-links` to a dedicated `exe.dev` VM (`mo-links.exe.xyz`, `systemd`, HTTPS proxy, `fnox` age secrets, `0o600` SQLite).
-  - [ ] Run live import of Robert's 1,875 Raindrop.io bookmarks and let background workers archive + FTS-index the library.
+  - [x] Run live import of Robert's 1,875 Raindrop.io bookmarks and let background workers archive + FTS-index the library.
   - [x] Ship a real `v0.2` feature/schema evolution live via `mo diff` → `mo rehearse` → `mo push` without downtime or lost bookmarks.
   - [x] Synthesize `DOGFOOD_LOG.md` into an actionable **Mo Phase 7** upstream roadmap & bug-fix plan (`docs/mo-phase7-plan.md`).
