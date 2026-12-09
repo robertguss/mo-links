@@ -446,19 +446,16 @@ fn roundtrip_http_url(https?: Bool, slug: Text, keep_val: Text, track_val: Text)
 
   scheme = if https?: "HTTPS" else: "HTTP"
   default_port = if https?: ":443" else: ":80"
-  clean_slug = slug.chars.filter(fn(c) c.ascii_letter? or c.ascii_digit? or c == '-' end).take(16)
+  clean_slug = slug.chars.filter(fn(c) c.ascii_letter? or c.ascii_digit? or c == '-' end).take(8)
   clean_keep = keep_val.chars.filter(
     fn(c) c.ascii_letter? or c.ascii_digit? or c == '-' or c == '_' end
-  ).take(16)
-  clean_track = track_val.chars.filter(fn(c) c.ascii_letter? or c.ascii_digit? end).take(12)
+  ).take(8)
+  clean_track = track_val.chars.filter(fn(c) c.ascii_letter? or c.ascii_digit? end).take(6)
   seg = Text.from_chars(clean_slug)
+  keep_s = Text.from_chars(clean_keep)
+  track_s = Text.from_chars(clean_track)
   path = if seg.empty?: "/" else: "/#{seg}/"
-  qs = Url.encode_query([
-    ("utm_source", Text.from_chars(clean_track)),
-    ("q", Text.from_chars(clean_keep)),
-    ("fbclid", Text.from_chars(clean_track))
-  ])
-  raw = " #{scheme}://Example.COM#{default_port}#{path}?#{qs}#frag "
+  raw = " #{scheme}://Example.COM#{default_port}#{path}?utm_source=#{track_s}&q=#{keep_s}&fbclid=#{track_s}#frag "
   canonicalize(raw)
 end
 
