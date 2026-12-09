@@ -4,6 +4,7 @@ Collection(..),
 Bookmark(..),
 BookmarkView(..),
 SaveOutcome(..),
+LibraryCounts(..),
 open_database,
 open_private_database,
 init_schema,
@@ -11,11 +12,16 @@ list_collections,
 create_collection,
 upsert_collection_from_raindrop,
 save_unsorted,
+upsert_link_from_raindrop,
 get_link,
 list_links_by_view,
+list_pending_link_ids,
+count_library,
 move_to_collection,
 update_link_archive,
+update_link_cover,
 trash_link,
+restore_link,
 delete_link_permanently,
 search_fts,
 build_fts_query
@@ -73,6 +79,21 @@ end
 enum SaveOutcome
   Created(link: Bookmark)
   Duplicate(link: Bookmark)
+end
+
+struct LibraryCounts
+  all_count: Int
+  unsorted_count: Int
+  broken_count: Int
+  trash_count: Int
+end
+
+struct CountRow
+  total: Int
+end
+
+struct IdRow
+  id: Int
 end
 
 link_columns = "id, raindrop_id, url, canonical_url, domain, title, excerpt, cover_url, collection_id, status, http_status, archived_text, archived_at, trashed_at, created_at, updated_at"
@@ -390,6 +411,139 @@ fn save_unsorted(
   )
 end
 
+fn find_link_by_raindrop_id(db: Sqlite.Database, raindrop_id: Int) : Result(
+  Option(Bookmark),
+  StoreError
+)
+  rows = try db.query(
+    "SELECT #{link_columns} FROM links WHERE raindrop_id = ?",
+    [Sqlite.Integer(raindrop_id)]
+  ).map_error(fn(e) Database(e) end)
+  Sqlite.decode_optional[Bookmark](rows).map_error(fn(e) Decode(e) end)
+end
+
+fn upsert_link_from_raindrop(
+  db: Sqlite.Database,
+  clock: Clock,
+  raindrop_id: Int,
+  raw_url: Text,
+  raw_title: Text,
+  raw_excerpt: Text,
+  raw_cover_url: Text,
+  collection_id: Option(Int),
+  raw_created_at: Text,
+  trashed?: Bool
+) : Result(Bookmark, StoreError)
+  canonical = try LinkUrl.canonicalize(raw_url).map_error(fn(e) InvalidUrl(e) end)
+  domain = try LinkUrl.extract_domain(raw_url).map_error(fn(e) InvalidUrl(e) end)
+  clean_url = raw_url.trim
+  trimmed_title = raw_title.trim
+  title = if trimmed_title.empty?: domain else: trimmed_title
+  excerpt = raw_excerpt.trim
+  cover_url = raw_cover_url.trim
+  now_iso = format_utc_iso(clock.now)
+  created_iso = if raw_created_at.trim.empty?: now_iso else: raw_created_at.trim
+  col_val = case collection_id
+    Some(cid): Sqlite.Integer(cid)
+    None: Sqlite.Null
+  end
+  trashed_val = if trashed?: Sqlite.String(now_iso) else: Sqlite.Null
+
+  Sqlite.transaction(
+    db,
+    fn(tx)
+      existing = case try find_link_by_raindrop_id(tx, raindrop_id)
+        Some(found): Some(found)
+        None: try find_link_by_canonical_url(tx, canonical)
+      end
+      case existing
+        Some(found):
+          next_title = if trimmed_title.empty?: found.title else: trimmed_title
+          next_excerpt = if excerpt.empty?: found.excerpt else: excerpt
+          next_cover = if cover_url.empty?: found.cover_url else: cover_url
+          _upd = try tx.execute(
+            "UPDATE links SET raindrop_id = ?, title = ?, excerpt = ?, cover_url = ?, collection_id = ?, trashed_at = ?, updated_at = ? WHERE id = ?",
+            [
+              Sqlite.Integer(raindrop_id),
+              Sqlite.String(next_title),
+              Sqlite.String(next_excerpt),
+              Sqlite.String(next_cover),
+              col_val,
+              trashed_val,
+              Sqlite.String(now_iso),
+              Sqlite.Integer(found.id)
+            ]
+          ).map_error(fn(e) Database(e) end)
+          refreshed = try get_link(tx, found.id)
+          case refreshed
+            Some(link): Ok(link)
+            None: Error(Missing(entity: "link"))
+          end
+        None:
+          exec = try tx.execute(
+            "INSERT INTO links (raindrop_id, url, canonical_url, domain, title, excerpt, cover_url, collection_id, status, http_status, archived_text, archived_at, trashed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', NULL, ?, ?, ?)",
+            [
+              Sqlite.Integer(raindrop_id),
+              Sqlite.String(clean_url),
+              Sqlite.String(canonical),
+              Sqlite.String(domain),
+              Sqlite.String(title),
+              Sqlite.String(excerpt),
+              Sqlite.String(cover_url),
+              col_val,
+              trashed_val,
+              Sqlite.String(created_iso),
+              Sqlite.String(now_iso)
+            ]
+          ).map_error(fn(e) Database(e) end)
+          inserted = try get_link(tx, exec.last_insert_rowid)
+          case inserted
+            Some(link): Ok(link)
+            None: Error(Missing(entity: "link"))
+          end
+      end
+    end,
+    fn(e) Database(e) end
+  )
+end
+
+fn list_pending_link_ids(db: Sqlite.Database, limit: Int) : Result(List(Int), StoreError)
+  lim = clamp_limit(limit)
+  rows = try db.query(
+    "SELECT id FROM links WHERE trashed_at IS NULL AND status = 'pending' ORDER BY created_at DESC, id DESC LIMIT ?",
+    [Sqlite.Integer(lim)]
+  ).map_error(fn(e) Database(e) end)
+  decoded = try Sqlite.decode[IdRow](rows).map_error(fn(e) Decode(e) end)
+  Ok(decoded.map(fn(r) r.id end))
+end
+
+fn query_count(db: Sqlite.Database, sql: Text) : Result(Int, StoreError)
+  rows = try db.query(sql, []).map_error(fn(e) Database(e) end)
+  row = try Sqlite.decode_one[CountRow](rows).map_error(fn(e) Decode(e) end)
+  Ok(row.total)
+end
+
+fn count_library(db: Sqlite.Database) : Result(LibraryCounts, StoreError)
+  all_c = try query_count(db, "SELECT COUNT(*) AS total FROM links WHERE trashed_at IS NULL")
+  unsorted_c = try query_count(
+    db,
+    "SELECT COUNT(*) AS total FROM links WHERE trashed_at IS NULL AND collection_id IS NULL"
+  )
+  broken_c = try query_count(
+    db,
+    "SELECT COUNT(*) AS total FROM links WHERE trashed_at IS NULL AND status = 'broken'"
+  )
+  trash_c = try query_count(db, "SELECT COUNT(*) AS total FROM links WHERE trashed_at IS NOT NULL")
+  Ok(
+    LibraryCounts(
+      all_count: all_c,
+      unsorted_count: unsorted_c,
+      broken_count: broken_c,
+      trash_count: trash_c
+    )
+  )
+end
+
 fn clamp_limit(limit: Int) : Int
   return 50 if limit <= 0
   return 200 if limit > 200
@@ -498,11 +652,42 @@ fn update_link_archive(
   end
 end
 
+fn update_link_cover(db: Sqlite.Database, clock: Clock, link_id: Int, cover_url: Text) : Result(
+  Bookmark,
+  StoreError
+)
+  now_iso = format_utc_iso(clock.now)
+  exec = try db.execute(
+    "UPDATE links SET cover_url = ?, updated_at = ? WHERE id = ?",
+    [Sqlite.String(cover_url.trim), Sqlite.String(now_iso), Sqlite.Integer(link_id)]
+  ).map_error(fn(e) Database(e) end)
+  return Error(Missing(entity: "link")) if exec.changes == 0
+  refreshed = try get_link(db, link_id)
+  case refreshed
+    Some(link): Ok(link)
+    None: Error(Missing(entity: "link"))
+  end
+end
+
 fn trash_link(db: Sqlite.Database, clock: Clock, link_id: Int) : Result(Bookmark, StoreError)
   now_iso = format_utc_iso(clock.now)
   exec = try db.execute(
     "UPDATE links SET trashed_at = ?, updated_at = ? WHERE id = ?",
     [Sqlite.String(now_iso), Sqlite.String(now_iso), Sqlite.Integer(link_id)]
+  ).map_error(fn(e) Database(e) end)
+  return Error(Missing(entity: "link")) if exec.changes == 0
+  refreshed = try get_link(db, link_id)
+  case refreshed
+    Some(link): Ok(link)
+    None: Error(Missing(entity: "link"))
+  end
+end
+
+fn restore_link(db: Sqlite.Database, clock: Clock, link_id: Int) : Result(Bookmark, StoreError)
+  now_iso = format_utc_iso(clock.now)
+  exec = try db.execute(
+    "UPDATE links SET trashed_at = NULL, updated_at = ? WHERE id = ?",
+    [Sqlite.String(now_iso), Sqlite.Integer(link_id)]
   ).map_error(fn(e) Database(e) end)
   return Error(Missing(entity: "link")) if exec.changes == 0
   refreshed = try get_link(db, link_id)
