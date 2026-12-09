@@ -1,5 +1,6 @@
 module App
 expose AppContext(..), SaveResponse(..), build_router
+use Archiver
 use Auth
 use Events
 use Form
@@ -9,18 +10,24 @@ use Json
 use LinkUrl
 use OwnerAuth
 use Process
+use Raindrop
 use Session
 use Store
+use SyncCoord
 use Web
 use WebTest
 
 struct AppContext
   sqlite: Sqlite
   db_path: Text
+  network: Network
+  env: Env
   clock: Clock
   rng: SecureRandom
   processes: Processes
   events: Option(Pid(Web.PubSubCmd(Events.LinkEvent)))
+  archiver: Option(Web.JobPool(Int))
+  coordinator: Option(SyncCoord.SyncCoordinator)
   auth: OwnerAuth.OwnerConfig
 end
 
@@ -49,6 +56,11 @@ struct SaveResponse
   created: Bool
   duplicate: Bool
   link: Store.Bookmark
+end
+
+struct ImportRequest
+  token: Option(Text)
+  include_trash: Option(Bool)
 end
 
 fn wants_json?(req: HttpServer.Request) : Bool
@@ -349,6 +361,7 @@ fn handle_save_post(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   )
     Ok(Store.Created(link: saved)):
       Events.publish(ctx.events, Events.from_bookmark("link_saved", saved))
+      Archiver.enqueue_link(ctx.archiver, saved.id)
       HttpServer.redirect_see_other("/")
     Ok(Store.Duplicate(link: existing)): HttpServer.html(
       200,
@@ -404,6 +417,7 @@ fn handle_api_save(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   )
     Ok(Store.Created(link: saved)):
       Events.publish(ctx.events, Events.from_bookmark("link_saved", saved))
+      Archiver.enqueue_link(ctx.archiver, saved.id)
       HttpServer.json_status(201, SaveResponse(created: true, duplicate: false, link: saved))
     Ok(Store.Duplicate(link: existing)): HttpServer.json_status(
       200,
@@ -411,6 +425,136 @@ fn handle_api_save(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
     )
     Error(Store.InvalidUrl(e)): HttpServer.json_status(400, ErrorPayload(error: url_error_text(e)))
     Error(_): HttpServer.json_status(500, ErrorPayload(error: "save failed"))
+  end
+end
+
+fn parse_import_request(req: HttpServer.Request, env: Env) : (Text, Bool)
+  ct = (req.header("Content-Type") or "").ascii_lowercase
+  if ct.starts_with?("application/json")
+    case Json.decode[ImportRequest](req.body)
+      Ok(payload):
+        tok = (payload.token or (env.get("RAINDROP_TOKEN") or "")).trim
+        (tok, payload.include_trash or true)
+      Error(_): ((env.get("RAINDROP_TOKEN") or "").trim, true)
+    end
+  else
+    case Form.parse_urlencoded(req)
+      Ok(fields):
+        raw_tok = Form.field(fields, "raindrop_token") or (env.get("RAINDROP_TOKEN") or "")
+        inc_trash = (Form.field(fields, "include_trash") or "true").trim.ascii_lowercase != "false"
+        (raw_tok.trim, inc_trash)
+      Error(_): ((env.get("RAINDROP_TOKEN") or "").trim, true)
+    end
+  end
+end
+
+fn raindrop_error_response(err: Raindrop.RaindropError) : HttpServer.Response
+  case err
+    Raindrop.MissingToken: HttpServer.json_status(
+      400,
+      ErrorPayload(error: "missing raindrop token")
+    )
+    Raindrop.Unauthorized: HttpServer.json_status(
+      401,
+      ErrorPayload(error: "raindrop rejected token")
+    )
+    Raindrop.ApiStatus(status: s): HttpServer.json_status(
+      502,
+      ErrorPayload(error: "raindrop api returned status #{s}")
+    )
+    Raindrop.NetworkFailed(_): HttpServer.json_status(
+      502,
+      ErrorPayload(error: "raindrop network request failed")
+    )
+    Raindrop.DecodeFailed(_): HttpServer.json_status(
+      502,
+      ErrorPayload(error: "raindrop response decode failed")
+    )
+    Raindrop.StorageFailed(_): HttpServer.json_status(
+      500,
+      ErrorPayload(error: "storage error during import")
+    )
+  end
+end
+
+fn handle_raindrop_import(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  db = if OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
+    case Store.open_database(ctx.sqlite, ctx.db_path)
+      Ok(d): d
+      Error(_): return HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
+    end
+  else
+    (sess_db, maybe_sess) = case load_session_for_request(ctx, wctx.request)
+      Ok(v): v
+      Error(res): return res
+    end
+    sess = case maybe_sess
+      Some(s): s
+      None: return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
+    end
+    form_csrf = extract_form_csrf(wctx.request)
+    if not OwnerAuth.verify_csrf_request(wctx.request, form_csrf, sess)
+      return HttpServer.json_status(403, ErrorPayload(error: "invalid csrf token"))
+    end
+    sess_db
+  end
+
+  (token, include_trash?) = parse_import_request(wctx.request, ctx.env)
+  return HttpServer.json_status(400, ErrorPayload(error: "missing raindrop token")) if token.empty?
+
+  case ctx.coordinator
+    Some(coord):
+      case coord.begin_import
+        Ok(_): Unit
+        Error(reason): return HttpServer.json_status(409, ErrorPayload(error: reason))
+      end
+    None: Unit
+  end
+
+  case Raindrop.import_all(ctx.network, db, ctx.clock, token, include_trash?)
+    Ok(summary):
+      case ctx.coordinator
+        Some(coord):
+          _p = coord.record_import_page(
+            summary.pages_fetched,
+            summary.collections_synced,
+            summary.links_synced
+          )
+          _done = coord.finish_import
+        None: Unit
+      end
+      case Store.list_pending_link_ids(db, 200)
+        Ok(ids):
+          for id in ids
+            Archiver.enqueue_link(ctx.archiver, id)
+          end
+        Error(_): Unit
+      end
+      if wants_json?(wctx.request)
+        HttpServer.json_status(200, summary)
+      else
+        HttpServer.redirect_see_other("/")
+      end
+    Error(err):
+      case ctx.coordinator
+        Some(coord): _f = coord.fail_import("raindrop import failed")
+        None: Unit
+      end
+      raindrop_error_response(err)
+  end
+end
+
+fn handle_sync_status(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  if not OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
+    case load_session_for_request(ctx, wctx.request)
+      Ok((_, Some(_))): Unit
+      Ok((_, None)): return HttpServer.json_status(401, ErrorPayload(error: "unauthorized"))
+      Error(res): return res
+    end
+  end
+  case ctx.coordinator
+    Some(coord): HttpServer.json_status(200, coord.status)
+    None: HttpServer.json_status(404, ErrorPayload(error: "coordinator not attached"))
   end
 end
 
@@ -434,6 +578,7 @@ fn build_router() : Web.Router(AppContext)
     "/settings",
     handle_settings_get
   ).get("/save", handle_save_get).post("/save", handle_save_post).post("/api/save", handle_api_save)
+    .post("/import/raindrop", handle_raindrop_import).get("/api/sync-status", handle_sync_status)
     .sse("/events", handle_events_sse).get("/", handle_home)
 end
 
@@ -446,10 +591,13 @@ end
 
 fn make_test_context(
   sql: Sqlite,
+  net: Network,
   clock: Clock,
   rng: SecureRandom,
   procs: Processes,
   events: Option(Pid(Web.PubSubCmd(Events.LinkEvent))),
+  archiver: Option(Web.JobPool(Int)),
+  coord: Option(SyncCoord.SyncCoordinator),
   env: Env,
   db_path: Text
 ) : AppContext
@@ -459,10 +607,14 @@ fn make_test_context(
   AppContext(
     sqlite: sql,
     db_path: db_path,
+    network: net,
+    env: env,
     clock: clock,
     rng: rng,
     processes: procs,
     events: events,
+    archiver: archiver,
+    coordinator: coord,
     auth: cfg
   )
 end
@@ -495,9 +647,12 @@ test "auth routes enforce unauthenticated redirect/401, login cookies, CSRF refu
   })
   ctx = make_test_context(
     Sqlite.fake(),
+    Network.fake({}),
     Clock.fixed(t0),
     rng,
     procs,
+    None,
+    None,
     None,
     env,
     "app-routes.sqlite"
@@ -670,10 +825,13 @@ test "POST /api/save enforces bearer auth, detects canonical duplicates, rejects
   })
   ctx = make_test_context(
     Sqlite.fake(),
+    Network.fake({}),
     Clock.fixed(t0),
     rng,
     procs,
     Some(broker),
+    None,
+    None,
     env,
     "api-save.sqlite"
   )
@@ -777,9 +935,12 @@ test "logout accepts valid form _csrf field and HttpServer.fake runs full transp
   })
   ctx = make_test_context(
     Sqlite.fake(),
+    Network.fake({}),
     Clock.fixed(t0),
     rng,
     procs,
+    None,
+    None,
     None,
     env,
     "app-transport.sqlite"

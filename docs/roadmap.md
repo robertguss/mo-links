@@ -12,7 +12,7 @@ Track A external dogfooding roadmap for `mo-links` (`v0.1.x`). Every milestone l
   - Build the unpacked Chromium MV3 extension (`extension/`) for Chrome/Arc/Brave, universal Safari bookmarklet, and documented 3-step iOS Share Sheet Apple Shortcut setup guide.
   - **Exit Gate:** End-to-end tests prove duplicate handling, bearer auth refusal on bad tokens, and `< 50 ms` save response; extension loads cleanly in Chromium.
 
-- [ ] **M3 — Raindrop.io API Importer & Background FTS5 Archiver**
+- [x] **M3 — Raindrop.io API Importer & Background FTS5 Archiver**
   - Implement idempotent Raindrop.io REST API importer in Mo (all flat collections + paginated raindrops).
   - Build bounded `Processes` background fetch pool + `durable actor` crawl coordinator: real HTTPS fetch, HTML metadata & readable-text extraction, FTS5 indexing, and broken-link classification.
   - **Exit Gate:** Fake-network tests cover redirects, malformed HTML, timeouts, SSRF refusals, idempotent re-imports, and full-text search recall.

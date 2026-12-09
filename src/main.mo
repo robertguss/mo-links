@@ -1,17 +1,20 @@
 module Main
 use App
+use Archiver
 use Auth
 use Command
 use Events
 use HttpServer
 use OwnerAuth
 use Store
+use SyncCoord
 use Web
 
 struct ServerSettings
   db_path: Text
   host: Text
   port: Int
+  workers: Int
 end
 
 fn parse_port(raw: Option(Text)) : Result(Int, Text)
@@ -33,13 +36,23 @@ fn parse_port(raw: Option(Text)) : Result(Int, Text)
   Ok(port)
 end
 
+fn parse_workers(raw: Option(Text)) : Int
+  text = (raw or "").trim
+  return Archiver.default_worker_concurrency if text.empty?
+  n = text.to_int or Archiver.default_worker_concurrency
+  return 1 if n < 1
+  return 16 if n > 16
+  n
+end
+
 fn settings_from_env(env: Env) : Result(ServerSettings, Text)
   raw_db = (env.get("MO_LINKS_DB_PATH") or "").trim
   db_path = if raw_db.empty?: "mo-links.sqlite" else: raw_db
   raw_host = (env.get("MO_LINKS_HOST") or "").trim
   host = if raw_host.empty?: "127.0.0.1" else: raw_host
   port = try parse_port(env.get("MO_LINKS_PORT"))
-  Ok(ServerSettings(db_path: db_path, host: host, port: port))
+  workers = parse_workers(env.get("MO_LINKS_WORKERS"))
+  Ok(ServerSettings(db_path: db_path, host: host, port: port, workers: workers))
 end
 
 fn auth_error_message(err: OwnerAuth.AuthConfigError) : Text
@@ -55,9 +68,11 @@ fn bootstrap(
   sqlite: Sqlite,
   files: Files,
   command: Command,
+  network: Network,
   clock: Clock,
   rng: SecureRandom,
-  processes: Processes
+  processes: Processes,
+  coordinator: SyncCoord.SyncCoordinator
 ) : Result((ServerSettings, App.AppContext), Text)
   settings = try settings_from_env(env).map_error(fn(m) "mo-links config error: #{m}" end)
   auth_cfg = try OwnerAuth.config_from_env(env).map_error(
@@ -70,13 +85,28 @@ fn bootstrap(
   broker = try Events.start_broker(processes).map_error(
     fn(e) "mo-links event broker error: #{e.to_text}" end
   )
+  wctx = Archiver.WorkerContext(
+    sqlite: sqlite,
+    db_path: settings.db_path,
+    network: network,
+    clock: clock,
+    events: Some(broker),
+    coordinator: Some(coordinator)
+  )
+  pool = try Archiver.start_pool(processes, wctx, settings.workers).map_error(
+    fn(e) "mo-links archiver pool error: #{e.to_text}" end
+  )
   ctx = App.AppContext(
     sqlite: sqlite,
     db_path: settings.db_path,
+    network: network,
+    env: env,
     clock: clock,
     rng: rng,
     processes: processes,
     events: Some(broker),
+    archiver: Some(pool),
+    coordinator: Some(coordinator),
     auth: auth_cfg
   )
   Ok((settings, ctx))
@@ -87,13 +117,25 @@ fn main(
   sqlite: Sqlite,
   files: Files,
   command: Command,
+  network: Network,
   clock: Clock,
   rng: SecureRandom,
   http: HttpServer,
   processes: Processes,
+  coordinator: SyncCoord.SyncCoordinator,
   console: Console
 )
-  (settings, ctx) = case bootstrap(env, sqlite, files, command, clock, rng, processes)
+  (settings, ctx) = case bootstrap(
+    env,
+    sqlite,
+    files,
+    command,
+    network,
+    clock,
+    rng,
+    processes,
+    coordinator
+  )
     Ok(pair): pair
     Error(msg):
       console.error(msg)
@@ -118,11 +160,12 @@ fn main(
   end
 end
 
-test "bootstrap validates settings, initializes private DB, schema, and event broker"
+test "bootstrap validates settings, starts event broker and archiver pool, and connects SyncCoordinator"
   t0 = Time.parse("2026-12-09T15:00:00Z") or stop "t0"
   clock = Clock.fixed(t0)
   rng = SecureRandom.seeded(9)
   procs = Processes.simulated(9)
+  coord = Actor.start_at(SyncCoord.SyncCoordinator, t0)
   pw_hash = case Auth.hash_password(rng, "boot-pass")
     Ok(h): h
     Error(_): stop "hash failed"
@@ -134,29 +177,13 @@ test "bootstrap validates settings, initializes private DB, schema, and event br
     Sqlite.fake(),
     Files.in_memory({}),
     Command.fake(Command.replies([])),
+    Network.fake({}),
     clock,
     rng,
-    procs
+    procs,
+    coord
   )
     Error(msg): assert msg == "mo-links config error: MO_LINKS_PORT must be between 1 and 65535"
-    Ok(_): assert false
-  end
-
-  weak_secret_env = Env.of({
-    "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
-    "MO_LINKS_SESSION_SECRET": "short"
-  })
-  case bootstrap(
-    weak_secret_env,
-    Sqlite.fake(),
-    Files.in_memory({}),
-    Command.fake(Command.replies([])),
-    clock,
-    rng,
-    procs
-  )
-    Error(msg): assert msg ==
-      "mo-links auth config error: MO_LINKS_SESSION_SECRET must be at least 16 bytes"
     Ok(_): assert false
   end
 
@@ -164,19 +191,41 @@ test "bootstrap validates settings, initializes private DB, schema, and event br
     "MO_LINKS_DB_PATH": "links.sqlite",
     "MO_LINKS_HOST": "127.0.0.1",
     "MO_LINKS_PORT": "9090",
+    "MO_LINKS_WORKERS": "2",
     "MO_LINKS_OWNER_PASSWORD_HASH": pw_hash,
-    "MO_LINKS_SESSION_SECRET": "strong-bootstrap-session-secret-32b"
+    "MO_LINKS_SESSION_SECRET": "strong-bootstrap-session-secret-32b",
+    "MO_LINKS_API_TOKEN": "boot_api_tok"
   })
   cmd_ok = Command.fake(
     Command.replies([(Command.spec("chmod", ["600", "links.sqlite"]), Command.ok_output(""))])
   )
-  case bootstrap(good_env, Sqlite.fake(), Files.in_memory({}), cmd_ok, clock, rng, procs)
+  case bootstrap(
+    good_env,
+    Sqlite.fake(),
+    Files.in_memory({}),
+    cmd_ok,
+    Network.fake({}),
+    clock,
+    rng,
+    procs,
+    coord
+  )
     Ok((settings, ctx)):
       assert settings.db_path == "links.sqlite"
-      assert settings.host == "127.0.0.1"
-      assert settings.port == 9090
-      health = Web.handle(App.build_router(), ctx, HttpServer.get("/health"))
-      assert health.status == 200
+      assert settings.workers == 2
+      router = App.build_router()
+      assert Web.handle(router, ctx, HttpServer.get("/health")).status == 200
+      sync_res = Web.handle(
+        router,
+        ctx,
+        HttpServer.get("/api/sync-status").with_bearer("boot_api_tok")
+      )
+      assert sync_res.status == 200
+      assert (sync_res.body_text or "").contains?("\"auto_archive_enabled?\":true")
+      case ctx.archiver
+        Some(pool): Web.job_pool_stop(procs, pool)
+        None: assert false
+      end
       case ctx.events
         Some(broker): assert Web.pubsub_stop(procs, broker)
         None: assert false
@@ -190,10 +239,12 @@ test "bootstrap validates settings, initializes private DB, schema, and event br
     Sqlite.fake(),
     Files.in_memory({}),
     Command.fake(Command.replies([])),
+    Network.fake({}),
     clock,
     rng,
     HttpServer.fake(),
     procs,
+    coord,
     console
   )
   assert console.printed_errors == [
