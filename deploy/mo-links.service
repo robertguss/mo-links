@@ -1,0 +1,25 @@
+[Unit]
+Description=mo-links personal bookmark manager (Mo 0.9.5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=exedev
+Group=exedev
+WorkingDirectory=/home/exedev/mo-links
+UMask=0077
+RuntimeDirectory=mo-links
+RuntimeDirectoryMode=0700
+Environment=HOME=/home/exedev
+Environment=MO_LINKS_DB_PATH=mo-links.sqlite
+Environment=MO_LINKS_HOST=127.0.0.1
+Environment=MO_LINKS_PORT=8080
+Environment=MO_LINKS_WORKERS=4
+Environment=MO_LINKS_SECURE_COOKIES=true
+ExecStart=/home/exedev/.local/bin/fnox -c /etc/mo-links/fnox.toml --no-daemon exec -- /home/exedev/.local/bin/mo serve /home/exedev/mo-links/src/main.mo --data /var/lib/mo-links --admin-socket /run/mo-links/admin.sock --port 0
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

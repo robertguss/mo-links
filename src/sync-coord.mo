@@ -8,6 +8,7 @@ record_import_page,
 finish_import,
 fail_import,
 record_archive_result,
+record_rearchive_run,
 set_auto_archive
 
 struct SyncStatus
@@ -17,6 +18,7 @@ struct SyncStatus
   imported_links: Int
   archived_ok: Int
   archived_broken: Int
+  rearchive_runs: Int
   last_error: Option(Text)
   last_import_at: Option(Text)
   last_archive_at: Option(Text)
@@ -30,6 +32,7 @@ struct SyncState
   imported_links: Int
   archived_ok: Int
   archived_broken: Int
+  rearchive_runs: Int
   last_error: Option(Text)
   last_import_at: Option(Text)
   last_archive_at: Option(Text)
@@ -44,6 +47,7 @@ fn initial_state() : SyncState
     imported_links: 0,
     archived_ok: 0,
     archived_broken: 0,
+    rearchive_runs: 0,
     last_error: None,
     last_import_at: None,
     last_archive_at: None,
@@ -59,6 +63,7 @@ durable actor SyncCoordinator
   finish_import,
   fail_import,
   record_archive_result,
+  record_rearchive_run,
   set_auto_archive
 
   promise on record_archive_result
@@ -68,6 +73,10 @@ durable actor SyncCoordinator
   promise on record_import_page
     after.imported_links >= before.imported_links and
       after.last_import_page >= before.last_import_page
+  end
+
+  promise on record_rearchive_run
+    after.rearchive_runs == before.rearchive_runs + 1
   end
 end
 
@@ -79,6 +88,7 @@ fn to_status(state: SyncState) : SyncStatus
     imported_links: state.imported_links,
     archived_ok: state.archived_ok,
     archived_broken: state.archived_broken,
+    rearchive_runs: state.rearchive_runs,
     last_error: state.last_error,
     last_import_at: state.last_import_at,
     last_archive_at: state.last_archive_at,
@@ -143,6 +153,11 @@ fn record_archive_result(state: SyncState, now: Time, ok?: Bool) : (SyncState, S
   (next, next)
 end
 
+fn record_rearchive_run(state: SyncState, now: Time) : (SyncState, SyncStatus)
+  next = state with { rearchive_runs: state.rearchive_runs + 1, last_archive_at: Some(now.to_text) }
+  (next, to_status(next))
+end
+
 fn set_auto_archive(state: SyncState, _now: Time, enabled?: Bool) : (SyncState, Bool)
   next = state with { auto_archive_enabled?: enabled? }
   (next, enabled?)
@@ -166,6 +181,8 @@ test "SyncCoordinator tracks import cursor, archive counters, and preserves stat
 
   _ok = coord.record_archive_result(true)
   _bad = coord.record_archive_result(false)
+  ra = coord.record_rearchive_run
+  assert ra.rearchive_runs == 1
   assert coord.set_auto_archive(false) == false
 
   Actor.crash(coord)
@@ -175,5 +192,6 @@ test "SyncCoordinator tracks import cursor, archive counters, and preserves stat
   assert restored.imported_links == 100
   assert restored.archived_ok == 1
   assert restored.archived_broken == 1
+  assert restored.rearchive_runs == 1
   assert not restored.auto_archive_enabled?
 end

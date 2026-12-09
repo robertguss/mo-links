@@ -18,6 +18,8 @@ Every entry feeds directly into `robertguss/mo` Phase 7 prioritization.
 | `DF-010` | 2026-12-09 | Runtime / JIT Perf | `P2` | `mo serve --engine jit` takes ~4.8s cold-start load-time Cranelift compilation on a 21-module app (~4.5k LOC), vs <0.5s on `--engine vm`. | Logged |
 | `DF-011` | 2026-12-09 | Stdlib / Docs | `P2` | `HttpServer.SseStream.write_event` omits parameter names in `mo doc`, `Web.pubsub_stop` (`Bool`) vs `Web.job_pool_stop` (`Unit`) disagree on return type, and `Actor.restart` bug text still names legacy `Simulation.restart`. | Worked around |
 | `DF-012` | 2026-12-09 | Compiler / Actors | `P3` | `E0101` rejects read-only actor `calls` handlers whose return type equals `state` (requiring a duplicate projection struct), and `mo serve --data DIR` fails if `DIR` doesn't exist yet instead of offering creation. | Worked around (`SyncStatus` struct) |
+| `DF-013` | 2026-12-09 | Live Upgrades | `P2` | Schema migrations require `use UpgradeOld`, which fails standalone `mo check`/`mo test` (`E0034`), forcing a two-step `mo push` (push transient migration candidate, then push clean v2 bundle). | Worked around (2-step push) |
+| `DF-014` | 2026-12-09 | Stdlib / Live Upgrades | `P1` | Stdlib `Web.pubsub_start` and `Web.job_pool_start` processes do not handle `Process.CodeSwap` / `Process.swap`, so every second consecutive `mo push` fails with `E1415: old generation still pinned by process(es)` unless `--force-purge` kills them. | Worked around (`--force-purge` + clean restart) |
 
 ---
 
@@ -126,3 +128,17 @@ Every entry feeds directly into `robertguss/mo` Phase 7 prioritization.
 - **Observed:** A read-only actor call `fn snapshot(state: SyncState, _now: Time) : SyncState` failed with `E0101: a service tool returns only its state` (treating it as an accidental timer signature), requiring a separate identical `SyncStatus` projection struct. Separately, `mo serve --data /nonexistent` errors with `E1409: No such file or directory`.
 - **Workaround:** Defined `SyncStatus` as a distinct read-only projection struct in `src/sync-coord.mo` and pre-created `--data` directory.
 - **Proposed upstream Phase 7 fix:** Allow an explicit read-only annotation (or distinguish timers purely by the `every` clause rather than return type equality) and consider a clearer hint or `--create-data` option for `mo serve --data`.
+
+### `DF-013` — `use UpgradeOld` forces a two-step `mo push` to keep the repo `mo check`-clean
+- **Observed:** Migrating `SyncCoordinator`'s `SyncState` from `v0.1` to `v0.2` via `mo diff` → `mo rehearse` → `mo push --migrate SyncCoord.migrate_v1_to_v2` worked cleanly (`activated ordinal 1 at sequence 1`), but any module containing `use UpgradeOld` fails standalone `mo check` / `mo test` with `E0034: .../upgrade-old.mo can't be read`.
+- **Impact:** Teams cannot commit a migration function in their repo and keep CI green; they must construct a transient migration directory, push it, and then immediately perform a second `mo push` with the clean `UpgradeOld`-free source tree.
+- **Workaround:** Staged a transient `~/mo-links-v02-mig` directory for Push #1 (`--migrate`), then pushed clean `~/mo-links-v02` as Push #2.
+- **Proposed upstream Phase 7 fix:** Support an optional separate migration file flag (`--migrate-file migrations/v1_to_v2.mo --migrate Migrate.v1_to_v2`) or conditional `migration fn` blocks ignored outside `--upgrade-from`/`--migrate` so the main repo always stays `mo check`/`mo test`-clean in a single push.
+
+### `DF-014` — Stdlib `Web.pubsub_start` and `Web.job_pool_start` pin the `old` generation across `mo push` (`E1415`)
+- **Observed:** After Push #1 (`v0.1 → v0.2-mig`) activated ordinal 1 cleanly on `mo-links.exe.xyz`, running Push #2 (`v0.2-mig → clean v0.2`) failed after the 5-second drain with:
+  `error E1415: old generation still pinned by process(es) p2, p3, p4, p5, p6, p7, p8; pass --force-purge to terminate them`.
+  Those 7 processes are the long-lived `Web.PubSub` broker and `Web.JobPool` supervisor + workers started in `src/main.mo`.
+- **Impact:** Every Mo web service using stdlib `Web.pubsub_start` or `Web.job_pool_start` can live-upgrade once, then blocks all subsequent `mo push` calls with `E1415` until `--force-purge` kills its broker and worker pool!
+- **Workaround:** Passed `--force-purge` for Push #2, then restarted `mo-links.service` so fresh `v0.2.0` PubSub and JobPool processes spawned cleanly.
+- **Proposed upstream Phase 7 fix:** Update `lib/web.mo` (`pubsub_start`, `job_pool_start`) and `lib/supervisor.mo` receive loops to use `receive_signal` and call `Process.swap` on `Process.CodeSwap`, and add a multi-push (`push #1` → `push #2`) integration test in `robertguss/mo` covering `Web.PubSub` + `Web.JobPool` + `HttpServer`.

@@ -65,6 +65,11 @@ struct ImportRequest
   include_trash: Option(Bool)
 end
 
+struct RearchiveResponse
+  queued: Int
+  rearchive_runs: Int
+end
+
 fn wants_json?(req: HttpServer.Request) : Bool
   accept = (req.header("Accept") or "").ascii_lowercase
   ct = (req.header("Content-Type") or "").ascii_lowercase
@@ -200,7 +205,7 @@ fn handle_health(ctx: AppContext, _wctx: Web.Context) : HttpServer.Response
   case db.query("SELECT 1", [])
     Ok(_): HttpServer.json_status(
       200,
-      HealthPayload(status: "ok", service: "mo-links", version: "0.1.0")
+      HealthPayload(status: "ok", service: "mo-links", version: "0.2.0")
     )
     Error(_): HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
   end
@@ -718,6 +723,40 @@ fn handle_raindrop_import(ctx: AppContext, wctx: Web.Context) : HttpServer.Respo
   end
 end
 
+fn handle_rearchive(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
+  db = if OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
+    case Store.open_database(ctx.sqlite, ctx.db_path)
+      Ok(d): d
+      Error(_): return HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
+    end
+  else
+    (sess_db, _sess) = case require_session_with_csrf(ctx, wctx.request)
+      Ok(v): v
+      Error(res): return res
+    end
+    sess_db
+  end
+
+  include_broken? = (wctx.request.query_param("include_broken") or "true").trim.ascii_lowercase !=
+    "false"
+  ids = case Store.list_rearchive_candidate_ids(db, include_broken?, 200)
+    Ok(found): found
+    Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
+  end
+  for id in ids
+    Archiver.enqueue_link(ctx.archiver, id)
+  end
+  runs = case ctx.coordinator
+    Some(coord): coord.record_rearchive_run.rearchive_runs
+    None: 0
+  end
+  if wants_json?(wctx.request)
+    HttpServer.json_status(200, RearchiveResponse(queued: ids.size, rearchive_runs: runs))
+  else
+    HttpServer.redirect_see_other("/settings")
+  end
+end
+
 fn handle_sync_status(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   if not OwnerAuth.verify_bearer_token(ctx.auth, wctx.request)
     case load_session_for_request(ctx, wctx.request)
@@ -767,8 +806,10 @@ fn build_router() : Web.Router(AppContext)
     "/settings",
     handle_settings_get
   ).get("/save", handle_save_get).post("/save", handle_save_post).post("/api/save", handle_api_save)
-    .post("/import/raindrop", handle_raindrop_import).get("/api/sync-status", handle_sync_status)
-    .get("/links/:id", handle_link_reader).post("/links/:id/move", handle_link_move).post(
+    .post("/import/raindrop", handle_raindrop_import).post("/api/rearchive", handle_rearchive).get(
+      "/api/sync-status",
+      handle_sync_status
+    ).get("/links/:id", handle_link_reader).post("/links/:id/move", handle_link_move).post(
       "/links/:id/trash",
       handle_link_trash
     ).post("/links/:id/restore", handle_link_restore).post(
@@ -1330,4 +1371,21 @@ test "POST /mcp enforces bearer auth and runs MCP tools over HTTP"
   )
   assert ok_save.status == 200
   assert (ok_save.body_text or "").contains?("\"created\":true")
+
+  coord = Actor.start_at(SyncCoord.SyncCoordinator, t0)
+  ctx_with_coord = ctx with { coordinator: Some(coord) }
+  rearch_unauth = Web.handle(router, ctx_with_coord, HttpServer.post("/api/rearchive"))
+  assert rearch_unauth.status == 401
+
+  rearch_ok = Web.handle(
+    router,
+    ctx_with_coord,
+    HttpServer.post("/api/rearchive").with_bearer("mcp_secret_token_456").with_header(
+      "Accept",
+      "application/json"
+    )
+  )
+  assert rearch_ok.status == 200
+  assert (rearch_ok.body_text or "").contains?("\"queued\":1")
+  assert (rearch_ok.body_text or "").contains?("\"rearchive_runs\":1")
 end

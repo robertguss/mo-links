@@ -16,6 +16,7 @@ upsert_link_from_raindrop,
 get_link,
 list_links_by_view,
 list_pending_link_ids,
+list_rearchive_candidate_ids,
 count_library,
 move_to_collection,
 update_link_archive,
@@ -515,6 +516,21 @@ fn list_pending_link_ids(db: Sqlite.Database, limit: Int) : Result(List(Int), St
     "SELECT id FROM links WHERE trashed_at IS NULL AND status = 'pending' ORDER BY created_at DESC, id DESC LIMIT ?",
     [Sqlite.Integer(lim)]
   ).map_error(fn(e) Database(e) end)
+  decoded = try Sqlite.decode[IdRow](rows).map_error(fn(e) Decode(e) end)
+  Ok(decoded.map(fn(r) r.id end))
+end
+
+fn list_rearchive_candidate_ids(db: Sqlite.Database, include_broken?: Bool, limit: Int) : Result(
+  List(Int),
+  StoreError
+)
+  lim = clamp_limit(limit)
+  sql = if include_broken?
+    "SELECT id FROM links WHERE trashed_at IS NULL AND (status = 'pending' OR status = 'broken') ORDER BY created_at DESC, id DESC LIMIT ?"
+  else
+    "SELECT id FROM links WHERE trashed_at IS NULL AND status = 'pending' ORDER BY created_at DESC, id DESC LIMIT ?"
+  end
+  rows = try db.query(sql, [Sqlite.Integer(lim)]).map_error(fn(e) Database(e) end)
   decoded = try Sqlite.decode[IdRow](rows).map_error(fn(e) Decode(e) end)
   Ok(decoded.map(fn(r) r.id end))
 end
