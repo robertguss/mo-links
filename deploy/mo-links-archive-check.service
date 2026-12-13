@@ -1,0 +1,15 @@
+[Unit]
+Description=Compare mo-links archive totals with SQLite
+After=mo-links.service
+
+[Service]
+Type=oneshot
+User=exedev
+Group=exedev
+UMask=0077
+StateDirectory=mo-links-archive-check
+StateDirectoryMode=0700
+Environment=HOME=/home/exedev
+WorkingDirectory=/home/exedev/mo-links
+ExecStart=/home/exedev/.local/bin/fnox -c /etc/mo-links/fnox.toml --no-daemon exec -- /usr/bin/python3 -B /home/exedev/mo-links/deploy/check_archives.py
+TimeoutStartSec=60

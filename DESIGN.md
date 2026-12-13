@@ -60,9 +60,20 @@ Direct read-only inspection of his live Raindrop.io account grounded every scope
 
 ### Core SQLite Tables
 - `collections(id INTEGER PRIMARY KEY, raindrop_id INTEGER UNIQUE, name TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`
-- `links(id INTEGER PRIMARY KEY, raindrop_id INTEGER UNIQUE, url TEXT NOT NULL, canonical_url TEXT NOT NULL UNIQUE, domain TEXT NOT NULL, title TEXT NOT NULL, excerpt TEXT NOT NULL, cover_url TEXT NOT NULL, collection_id INTEGER REFERENCES collections(id), status TEXT NOT NULL DEFAULT 'pending', http_status INTEGER, archived_text TEXT NOT NULL DEFAULT '', archived_at TEXT, trashed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+- `links(id INTEGER PRIMARY KEY, raindrop_id INTEGER UNIQUE, url TEXT NOT NULL, canonical_url TEXT NOT NULL UNIQUE, domain TEXT NOT NULL, title TEXT NOT NULL, excerpt TEXT NOT NULL, cover_url TEXT NOT NULL, collection_id INTEGER REFERENCES collections(id), status TEXT NOT NULL DEFAULT 'pending', http_status INTEGER, archived_text TEXT NOT NULL DEFAULT '', archived_at TEXT, archive_until INTEGER, archive_attempt INTEGER NOT NULL DEFAULT 0, trashed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
 - `links_fts` (SQLite FTS5 virtual table indexing `title`, `domain`, `url`, `excerpt`, `archived_text`, kept in sync via SQLite triggers or explicit transactional updates).
 - `sessions` (via `arvo-auth` kit conventions, HMAC-signed HTTP-only cookies).
+
+### Archive recovery
+
+Startup resumes untrashed pending rows in batches of 200. A worker claims a row for 75 seconds
+before fetching it. Only the current, unexpired attempt can commit the archive and cover.
+An interrupted fetch can repeat after expiry. Explicit rearchive moves selected broken links
+back to pending before dispatch. Ordinary recovery leaves other broken links alone.
+
+`GET /api/sync-status` counts current untrashed `ok` and `broken` links in SQLite. Retrying,
+trashing or restoring a link can change those counts. The durable coordinator retains its
+history of reported results and supplies the other status fields.
 
 ## 4. Security & Privacy Boundaries
 

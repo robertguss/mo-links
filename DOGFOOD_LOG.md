@@ -20,6 +20,9 @@ Every entry feeds directly into `robertguss/mo` Phase 7 prioritization.
 | `DF-012` | 2026-12-09 | Compiler / Actors | `P3` | `E0101` rejects read-only actor `calls` handlers whose return type equals `state` (requiring a duplicate projection struct), and `mo serve --data DIR` fails if `DIR` doesn't exist yet instead of offering creation. | Worked around (`SyncStatus` struct) |
 | `DF-013` | 2026-12-09 | Live Upgrades | `P2` | Schema migrations require `use UpgradeOld`, which fails standalone `mo check`/`mo test` (`E0034`), forcing a two-step `mo push` (push transient migration candidate, then push clean v2 bundle). | Worked around (2-step push) |
 | `DF-014` | 2026-12-09 | Stdlib / Live Upgrades | `P1` | Stdlib `Web.pubsub_start` and `Web.job_pool_start` processes do not handle `Process.CodeSwap` / `Process.swap`, so every second consecutive `mo push` fails with `E1415: old generation still pinned by process(es)` unless `--force-purge` kills them. | Worked around (`--force-purge` + clean restart) |
+| `DF-015` | 2026-12-12 | SQLite | `P2` | `Sqlite.ExecResult.changes` counts trigger writes. An exclusive update of one link can return more than one change. | Use `UPDATE ... RETURNING` for the claim. |
+| `DF-016` | 2026-12-13 | Upgrade replay | `P1` | The new Web shutdown result prevents replay of recorded callers with unused results. | Re-record compatible callers on the old runtime before the upgrade. |
+| `DF-017` | 2026-12-13 | Distribution | `P2` | The Linux binary selected by the development VM's mise shim requires an unavailable GLIBC_2.43. | Verified with a local release build. |
 
 ---
 
@@ -142,3 +145,43 @@ Every entry feeds directly into `robertguss/mo` Phase 7 prioritization.
 - **Impact:** Every Mo web service using stdlib `Web.pubsub_start` or `Web.job_pool_start` can live-upgrade once, then blocks all subsequent `mo push` calls with `E1415` until `--force-purge` kills its broker and worker pool!
 - **Workaround:** Passed `--force-purge` for Push #2, then restarted `mo-links.service` so fresh `v0.2.0` PubSub and JobPool processes spawned cleanly.
 - **Proposed upstream Phase 7 fix:** Update `lib/web.mo` (`pubsub_start`, `job_pool_start`) and `lib/supervisor.mo` receive loops to use `receive_signal` and call `Process.swap` on `Process.CodeSwap`, and add a multi-push (`push #1` → `push #2`) integration test in `robertguss/mo` covering `Web.PubSub` + `Web.JobPool` + `HttpServer`.
+
+### `DF-015` — Row counts include trigger writes
+
+With Mo 0.9.5, run the following test in `src/store.mo` using `mo test --only Store src/main.mo`.
+
+```mo
+test "a single link update also writes the FTS index"
+  db = must_ok_store(open_database(Sqlite.fake(), "changes.sqlite"))
+  clock = Clock.fixed(Time.parse("2026-12-09T10:00:00Z") or stop "now")
+  assert init_schema(db, clock) == Ok(Unit)
+  _saved = must_ok_store(save_unsorted(db, clock, "https://example.com/item", "", "", ""))
+  changed = must_ok_store(db.execute("UPDATE links SET title = 'new' WHERE id = 1", []))
+  assert changed.changes > 1
+end
+```
+
+The full-text index trigger contributes to the connection's total change count. Testing
+`changes == 1` caused workers to skip a successful claim. The archive query now uses
+`UPDATE ... RETURNING` to retrieve the claimed row.
+
+### `DF-016` — Upgrade replay fails before the candidate can fix old callers
+
+On a disposable copy of a populated 0.2.0 data folder with an unreplayed log tail from Mo
+0.9.5 before the Boolean Web shutdown change, run the new runtime with
+`mo serve src/main.mo --data COPY --upgrade`. The corrected candidate passes `mo check`,
+but startup returns E1429. Checking the recorded source with the new runtime reports E0053
+and E0056 at the two test calls to `Web.job_pool_stop`.
+
+On a fresh copy with no pending work and networking disabled, keep the old runtime and
+change both recorded test calls to `_stopped = Web.job_pool_stop(procs, pool)`. Run
+`mo serve src/main.mo --data COPY --upgrade` with this intermediate source and stop cleanly.
+Repeat with the new runtime and final source containing both assertions. Restart without
+`--upgrade`. Verify the coordinator fields and compare archive counts against SQLite.
+
+### `DF-017` — Linux binary from mise fails before startup
+
+On the development VM, run `mise which mo` and `mo --version`. The executable under
+`mise/installs/github-robertguss-mo/latest` reports that `libm.so.6` lacks
+`GLIBC_2.43`. Build the matching Mo checkout with `cargo build --release --bin mo`
+and run its `target/release/mo` directly. The same executable ran on the application VM.

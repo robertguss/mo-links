@@ -18,3 +18,21 @@ Built to replace [Raindrop.io](https://raindrop.io) for daily personal link savi
 - [DESIGN.md](DESIGN.md) — Locked architecture, schema, security boundaries, and explicit non-goals.
 - [docs/roadmap.md](docs/roadmap.md) — Phased implementation milestones (`M1`–`M6`).
 - [DOGFOOD_LOG.md](DOGFOOD_LOG.md) — Append-only Mo language, stdlib, kit, and runtime friction & bug log feeding back into `robertguss/mo` Phase 7.
+
+## Archive operations
+
+Startup resumes pending work automatically. Allow 75 seconds for a fetch interrupted by a
+process stop to become eligible again. Check the archive totals before requesting a retry.
+The status endpoint counts current untrashed links, so a broken link is a completed attempt.
+
+The optional systemd units in `deploy/` run `check_archives.py` every 15 minutes using the
+service's fnox configuration. They require Python 3 and SQLite 3.30 or later. The check
+compares the authenticated status endpoint to SQLite and logs aggregate counts. It fails
+if they disagree after three samples or the lowest pending link ID persists for 30 minutes.
+The check never queues work or restarts the app. Failures appear in the system journal.
+
+```sh
+systemctl list-timers mo-links-archive-check.timer
+journalctl -u mo-links-archive-check.service -n 20 --no-pager
+python3 -B -m unittest deploy.test_check_archives
+```

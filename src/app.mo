@@ -470,6 +470,9 @@ fn handle_link_restore(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
   end
   case Store.restore_link(db, ctx.clock, id)
     Ok(restored):
+      if restored.status == "pending"
+        Archiver.enqueue_link(ctx.archiver, restored.id)
+      end
       Events.publish(ctx.events, Events.from_bookmark("link_updated", restored))
       HttpServer.redirect_see_other(next_url)
     Error(Store.Missing(entity: e)): HttpServer.json_status(
@@ -739,7 +742,7 @@ fn handle_rearchive(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
 
   include_broken? = (wctx.request.query_param("include_broken") or "true").trim.ascii_lowercase !=
     "false"
-  ids = case Store.list_rearchive_candidate_ids(db, include_broken?, 200)
+  ids = case Store.prepare_rearchive(db, include_broken?, 200)
     Ok(found): found
     Error(_): return HttpServer.json_status(500, ErrorPayload(error: "storage error"))
   end
@@ -766,7 +769,23 @@ fn handle_sync_status(ctx: AppContext, wctx: Web.Context) : HttpServer.Response
     end
   end
   case ctx.coordinator
-    Some(coord): HttpServer.json_status(200, coord.status)
+    Some(coord):
+      db = case Store.open_database(ctx.sqlite, ctx.db_path)
+        Ok(d): d
+        Error(_): return HttpServer.json_status(503, ErrorPayload(error: "database unavailable"))
+      end
+      counts = case Store.archive_counts(db)
+        Ok(c): c
+        Error(_): return HttpServer.json_status(
+          503,
+          ErrorPayload(error: "archive counts unavailable")
+        )
+      end
+      snapshot = coord.status with {
+        archived_ok: counts.archived_ok,
+        archived_broken: counts.archived_broken
+      }
+      HttpServer.json_status(200, snapshot)
     None: HttpServer.json_status(404, ErrorPayload(error: "coordinator not attached"))
   end
 end
@@ -1374,6 +1393,15 @@ test "POST /mcp enforces bearer auth and runs MCP tools over HTTP"
 
   coord = Actor.start_at(SyncCoord.SyncCoordinator, t0)
   ctx_with_coord = ctx with { coordinator: Some(coord) }
+  _recorded = coord.record_archive_result(true)
+  status_res = Web.handle(
+    router,
+    ctx_with_coord,
+    HttpServer.get("/api/sync-status").with_bearer("mcp_secret_token_456")
+  )
+  assert status_res.status == 200
+  assert (status_res.body_text or "").contains?("\"archived_ok\":0")
+  assert coord.status.archived_ok == 1
   rearch_unauth = Web.handle(router, ctx_with_coord, HttpServer.post("/api/rearchive"))
   assert rearch_unauth.status == 401
 

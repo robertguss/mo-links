@@ -1,6 +1,7 @@
 module Archiver
 expose FetchError(..),
 WorkerContext(..),
+resume_pending,
 max_redirects,
 max_body_bytes,
 default_worker_concurrency,
@@ -122,37 +123,34 @@ fn archive_link(
   events: Option(Pid(Web.PubSubCmd(Events.LinkEvent))),
   coordinator: Option(SyncCoord.SyncCoordinator),
   link_id: Int
-) : Result(Store.Bookmark, Store.StoreError)
+) : Result(Unit, Store.StoreError)
   db = try Store.open_database(sqlite, db_path)
-  link = case try Store.get_link(db, link_id)
-    Some(l): l
-    None: return Error(Store.Missing(entity: "link"))
+  link = case try Store.claim_archive(db, clock.now, link_id)
+    Some(value): value
+    None: return Ok(Unit)
   end
-
   case fetch_url(network, link.url)
     Ok((final_url, status_code, body)):
       meta = HtmlExtract.extract(body, final_url)
       next_title = choose_title(link.title, link.domain, meta.title)
       next_excerpt = if link.excerpt.trim.empty?: meta.excerpt else: link.excerpt
-      if link.cover_url.trim.empty? and not meta.cover_url.empty?
-        _cov = try Store.update_link_cover(db, clock, link.id, meta.cover_url)
-      end
       updated = try Store.update_link_archive(
         db,
         clock,
-        link.id,
+        link,
         next_title,
         next_excerpt,
         meta.readable_text,
         "ok",
-        Some(status_code)
+        Some(status_code),
+        meta.cover_url
       )
       Events.publish(events, Events.from_bookmark("link_updated", updated))
       case coordinator
         Some(c): _st = c.record_archive_result(true)
         None: Unit
       end
-      Ok(updated)
+      Ok(Unit)
     Error(err):
       code = case err
         HttpStatusError(status: s): Some(s)
@@ -165,19 +163,20 @@ fn archive_link(
       updated = try Store.update_link_archive(
         db,
         clock,
-        link.id,
+        link,
         link.title,
         link.excerpt,
         link.archived_text,
         "broken",
-        code
+        code,
+        ""
       )
       Events.publish(events, Events.from_bookmark("link_updated", updated))
       case coordinator
         Some(c): _st = c.record_archive_result(false)
         None: Unit
       end
-      Ok(updated)
+      Ok(Unit)
   end
 end
 
@@ -217,6 +216,73 @@ fn enqueue_link(pool: Option(Web.JobPool(Int)), link_id: Int) : Unit
       Ok(_): Unit
       Error(_): Unit
     end
+  end
+end
+
+fn resume_pending(processes: Processes, wctx: WorkerContext, pool: Web.JobPool(Int), through: Int) : Result(
+  Unit,
+  Process.SpawnError
+)
+  return Ok(Unit) if through == 0
+  _pid = try Process.spawn[Unit](
+    processes,
+    fn(inbox) recovery_loop(processes, wctx, pool, through, inbox) end
+  )
+  Ok(Unit)
+end
+
+fn recovery_loop(
+  processes: Processes,
+  wctx: WorkerContext,
+  pool: Web.JobPool(Int),
+  through: Int,
+  inbox: Mailbox(Unit)
+) : Unit
+  while not Process.code_upgraded?(processes)
+    case recover_pages(processes, wctx, pool, through, inbox)
+      Ok(Unit): return Unit
+      Error(_): return Unit if not recovery_wait?(inbox)
+    end
+  end
+end
+
+fn recover_pages(
+  processes: Processes,
+  wctx: WorkerContext,
+  pool: Web.JobPool(Int),
+  through: Int,
+  inbox: Mailbox(Unit)
+) : Result(Unit, Store.StoreError)
+  db = try Store.open_database(wctx.sqlite, wctx.db_path)
+  while not Process.code_upgraded?(processes)
+    page = try Store.recovery_page(db, through, wctx.clock.now)
+    return Ok(Unit) if page.empty?
+    var submitted = false
+    for row in page
+      if row.ready == 1
+        case Web.job_pool_enqueue(pool, row.id)
+          Ok(_): submitted = true
+          Error(Process.Full): break
+          Error(_): return Ok(Unit)
+        end
+      end
+    end
+    if submitted
+      while not Process.code_upgraded?(processes) and
+        not Web.job_pool_drain(processes, pool, 1.second)
+        return Ok(Unit) if not recovery_wait?(inbox)
+      end
+    else
+      return Ok(Unit) if not recovery_wait?(inbox)
+    end
+  end
+  Ok(Unit)
+end
+
+fn recovery_wait?(inbox: Mailbox(Unit)) : Bool
+  case inbox.receive_signal(1.second)
+    Error(Process.Closed): false
+    else: true
   end
 end
 
@@ -325,7 +391,7 @@ test "bounded job pool archives saved links into FTS5 and classifies broken link
   enqueue_link(Some(pool), l_good.id)
   enqueue_link(Some(pool), l_bad.id)
   assert Web.job_pool_drain(procs, pool, 5.seconds)
-  Web.job_pool_stop(procs, pool)
+  assert Web.job_pool_stop(procs, pool)
 
   refreshed_good = must_ok_arch(Store.get_link(db, l_good.id)) or stop "missing good"
   assert refreshed_good.status == "ok"

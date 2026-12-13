@@ -249,12 +249,13 @@ test "Raindrop importer syncs flat collections, maps Unsorted/collection/Trash, 
     Store.update_link_archive(
       db,
       clock,
-      eng_link.id,
+      must_ok_rd(Store.claim_archive(db, clock.now, eng_link.id)) or stop "claim",
       eng_link.title,
       eng_link.excerpt,
       "Preserved archived article body",
       "ok",
-      Some(200)
+      Some(200),
+      ""
     )
   )
 

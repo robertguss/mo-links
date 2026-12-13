@@ -257,12 +257,13 @@ test "MCP server exposes all 6 tools and executes end-to-end agent triage workfl
     Store.update_link_archive(
       db,
       clock,
-      1,
+      must_ok_mcp(Store.claim_archive(db, clock.now, 1)) or stop "claim",
       "Cranelift Notes",
       "JIT compiler walkthrough",
       "Register allocation with regalloc2 and e-graphs.",
       "ok",
-      Some(200)
+      Some(200),
+      ""
     )
   )
 

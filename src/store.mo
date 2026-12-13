@@ -16,11 +16,17 @@ upsert_link_from_raindrop,
 get_link,
 list_links_by_view,
 list_pending_link_ids,
-list_rearchive_candidate_ids,
+prepare_rearchive,
 count_library,
 move_to_collection,
 update_link_archive,
-update_link_cover,
+ArchiveClaim(..),
+claim_archive,
+pending_through,
+recovery_page,
+RecoveryRow(..),
+archive_counts,
+ArchiveCounts(..),
 trash_link,
 restore_link,
 delete_link_permanently,
@@ -180,6 +186,11 @@ fn schema_migrations() : List(Migrations.Migration)
           VALUES (new.id, new.title, new.domain, new.url, new.excerpt, new.archived_text);
         END;
         """
+    ),
+    Migrations.Migration(
+      version: 2,
+      name: "archive_leases",
+      sql: "ALTER TABLE links ADD COLUMN archive_until INTEGER; ALTER TABLE links ADD COLUMN archive_attempt INTEGER NOT NULL DEFAULT 0;"
     )
   ]
 end
@@ -520,17 +531,15 @@ fn list_pending_link_ids(db: Sqlite.Database, limit: Int) : Result(List(Int), St
   Ok(decoded.map(fn(r) r.id end))
 end
 
-fn list_rearchive_candidate_ids(db: Sqlite.Database, include_broken?: Bool, limit: Int) : Result(
+fn prepare_rearchive(db: Sqlite.Database, include_broken?: Bool, limit: Int) : Result(
   List(Int),
   StoreError
 )
-  lim = clamp_limit(limit)
-  sql = if include_broken?
-    "SELECT id FROM links WHERE trashed_at IS NULL AND (status = 'pending' OR status = 'broken') ORDER BY created_at DESC, id DESC LIMIT ?"
-  else
-    "SELECT id FROM links WHERE trashed_at IS NULL AND status = 'pending' ORDER BY created_at DESC, id DESC LIMIT ?"
-  end
-  rows = try db.query(sql, [Sqlite.Integer(lim)]).map_error(fn(e) Database(e) end)
+  return list_pending_link_ids(db, limit) if not include_broken?
+  rows = try db.query(
+    "UPDATE links SET status = 'pending' WHERE id IN (SELECT id FROM links WHERE trashed_at IS NULL AND status IN ('pending', 'broken') ORDER BY created_at DESC, id DESC LIMIT ?) RETURNING id",
+    [Sqlite.Integer(clamp_limit(limit))]
+  ).map_error(fn(e) Database(e) end)
   decoded = try Sqlite.decode[IdRow](rows).map_error(fn(e) Decode(e) end)
   Ok(decoded.map(fn(r) r.id end))
 end
@@ -633,24 +642,89 @@ fn move_to_collection(db: Sqlite.Database, clock: Clock, link_id: Int, collectio
   )
 end
 
+struct RecoveryRow
+  id: Int
+  ready: Int
+end
+
+struct ArchiveCounts
+  archived_ok: Int
+  archived_broken: Int
+end
+
+fn archive_counts(db: Sqlite.Database) : Result(ArchiveCounts, StoreError)
+  rows = try db.query(
+    "SELECT count(CASE WHEN status = 'ok' THEN 1 END) AS archived_ok, count(CASE WHEN status = 'broken' THEN 1 END) AS archived_broken FROM links WHERE trashed_at IS NULL",
+    []
+  ).map_error(fn(e) Database(e) end)
+  Sqlite.decode_one[ArchiveCounts](rows).map_error(fn(e) Decode(e) end)
+end
+
+fn pending_through(db: Sqlite.Database) : Result(Int, StoreError)
+  query_count(
+    db,
+    "SELECT coalesce(max(id), 0) AS total FROM links WHERE status = 'pending' AND trashed_at IS NULL"
+  )
+end
+
+fn recovery_page(db: Sqlite.Database, through: Int, now: Time) : Result(
+  List(RecoveryRow),
+  StoreError
+)
+  rows = try db.query(
+    "SELECT id, CASE WHEN archive_until IS NULL OR archive_until <= ? THEN 1 ELSE 0 END AS ready FROM links WHERE id <= ? AND status = 'pending' AND trashed_at IS NULL ORDER BY ready DESC, id LIMIT 200",
+    [Sqlite.Integer(now.unix_micros), Sqlite.Integer(through)]
+  ).map_error(fn(e) Database(e) end)
+  Sqlite.decode[RecoveryRow](rows).map_error(fn(e) Decode(e) end)
+end
+
+struct ArchiveClaim
+  id: Int
+  canonical_url: Text
+  url: Text
+  title: Text
+  domain: Text
+  excerpt: Text
+  archived_text: Text
+  archive_until: Int
+  archive_attempt: Int
+end
+
+fn claim_archive(db: Sqlite.Database, now: Time, link_id: Int) : Result(
+  Option(ArchiveClaim),
+  StoreError
+)
+  rows = try db.query(
+    "UPDATE links SET archive_until = ?, archive_attempt = archive_attempt + 1 WHERE id = ? AND trashed_at IS NULL AND status = 'pending' AND (archive_until IS NULL OR archive_until <= ?) RETURNING id, canonical_url, url, title, domain, excerpt, archived_text, archive_until, archive_attempt",
+    [
+      Sqlite.Integer((now + 75.seconds).unix_micros),
+      Sqlite.Integer(link_id),
+      Sqlite.Integer(now.unix_micros)
+    ]
+  ).map_error(fn(e) Database(e) end)
+  Sqlite.decode_optional[ArchiveClaim](rows).map_error(fn(e) Decode(e) end)
+end
+
 fn update_link_archive(
   db: Sqlite.Database,
   clock: Clock,
-  link_id: Int,
+  claim: ArchiveClaim,
   title: Text,
   excerpt: Text,
   archived_text: Text,
   status: Text,
-  http_status: Option(Int)
+  http_status: Option(Int),
+  cover_url: Text
 ) : Result(Bookmark, StoreError)
-  now_iso = format_utc_iso(clock.now)
+  now = clock.now
+  now_iso = format_utc_iso(now)
   http_val = case http_status
     Some(code): Sqlite.Integer(code)
     None: Sqlite.Null
   end
   archived_at_val = if archived_text.trim.empty?: Sqlite.Null else: Sqlite.String(now_iso)
   exec = try db.execute(
-    "UPDATE links SET title = ?, excerpt = ?, archived_text = ?, status = ?, http_status = ?, archived_at = ?, updated_at = ? WHERE id = ?",
+    "UPDATE links SET title = ?, excerpt = ?, archived_text = ?, status = ?, http_status = ?, archived_at = ?, updated_at = ?, cover_url = CASE WHEN trim(cover_url) = '' THEN ? ELSE cover_url END, archive_until = NULL WHERE id = ? AND canonical_url = ? AND archive_attempt = ? AND archive_until = ? AND archive_until > ? AND trashed_at IS NULL",
     [
       Sqlite.String(title.trim),
       Sqlite.String(excerpt.trim),
@@ -659,28 +733,16 @@ fn update_link_archive(
       http_val,
       archived_at_val,
       Sqlite.String(now_iso),
-      Sqlite.Integer(link_id)
+      Sqlite.String(cover_url.trim),
+      Sqlite.Integer(claim.id),
+      Sqlite.String(claim.canonical_url),
+      Sqlite.Integer(claim.archive_attempt),
+      Sqlite.Integer(claim.archive_until),
+      Sqlite.Integer(now.unix_micros)
     ]
   ).map_error(fn(e) Database(e) end)
   return Error(Missing(entity: "link")) if exec.changes == 0
-  refreshed = try get_link(db, link_id)
-  case refreshed
-    Some(link): Ok(link)
-    None: Error(Missing(entity: "link"))
-  end
-end
-
-fn update_link_cover(db: Sqlite.Database, clock: Clock, link_id: Int, cover_url: Text) : Result(
-  Bookmark,
-  StoreError
-)
-  now_iso = format_utc_iso(clock.now)
-  exec = try db.execute(
-    "UPDATE links SET cover_url = ?, updated_at = ? WHERE id = ?",
-    [Sqlite.String(cover_url.trim), Sqlite.String(now_iso), Sqlite.Integer(link_id)]
-  ).map_error(fn(e) Database(e) end)
-  return Error(Missing(entity: "link")) if exec.changes == 0
-  refreshed = try get_link(db, link_id)
+  refreshed = try get_link(db, claim.id)
   case refreshed
     Some(link): Ok(link)
     None: Error(Missing(entity: "link"))
@@ -690,7 +752,7 @@ end
 fn trash_link(db: Sqlite.Database, clock: Clock, link_id: Int) : Result(Bookmark, StoreError)
   now_iso = format_utc_iso(clock.now)
   exec = try db.execute(
-    "UPDATE links SET trashed_at = ?, updated_at = ? WHERE id = ?",
+    "UPDATE links SET archive_until = NULL, trashed_at = ?, updated_at = ? WHERE id = ?",
     [Sqlite.String(now_iso), Sqlite.String(now_iso), Sqlite.Integer(link_id)]
   ).map_error(fn(e) Database(e) end)
   return Error(Missing(entity: "link")) if exec.changes == 0
@@ -890,12 +952,13 @@ test "link save, canonical duplicate detection, views, moves, trash, and FTS5 sy
     update_link_archive(
       db,
       clock1,
-      link1.id,
+      must_ok_store(claim_archive(db, t1, link1.id)) or stop "claim",
       "Mo Runtime Architecture",
       "Updated excerpt",
       "Deterministic VOPR chaos testing and zero-socket sqlite fakes.",
       "ok",
-      Some(200)
+      Some(200),
+      ""
     )
   )
   assert must_ok_store(search_fts(db, "Cranelift", false, 20)).size == 0
@@ -904,7 +967,17 @@ test "link save, canonical duplicate detection, views, moves, trash, and FTS5 sy
   assert (hits_updated.first or stop "updated hit").id == link1.id
 
   _broken = must_ok_store(
-    update_link_archive(db, clock1, link2.id, link2.title, link2.excerpt, "", "broken", Some(404))
+    update_link_archive(
+      db,
+      clock1,
+      must_ok_store(claim_archive(db, t1, link2.id)) or stop "claim",
+      link2.title,
+      link2.excerpt,
+      "",
+      "broken",
+      Some(404),
+      ""
+    )
   )
   assert must_ok_store(list_links_by_view(db, Broken, 50, 0)).size == 1
 
@@ -947,4 +1020,83 @@ test "open_private_database enforces 0o600 permissions on db and wal sidecars"
     "mo-links.sqlite"
   ) is
     Error(PermissionsFailed(reason: _))
+end
+
+test "upgrade pending rows, reclaim only expired work and reject a stale completion"
+  db = must_ok_store(open_database(Sqlite.fake(), "archive.sqlite"))
+  now = Time.parse("2026-12-09T10:00:00Z") or stop "now"
+  clock = Clock.fixed(now)
+  first = schema_migrations().first or stop "migration"
+  assert Migrations.run(db, clock, [first]) == Ok(1)
+  saved = must_ok_store(save_unsorted(db, clock, "https://example.com/old", "", "", ""))
+  id = case saved
+    Created(link: l): l.id
+    Duplicate(link: _): stop "expected a new link"
+  end
+  assert init_schema(db, clock) == Ok(Unit)
+  assert init_schema(db, clock) == Ok(Unit)
+  assert pending_through(db) == Ok(id)
+  assert recovery_page(db, id, now) == Ok([RecoveryRow(id: id, ready: 1)])
+  old = must_ok_store(claim_archive(db, now, id)) or stop "claim"
+  assert claim_archive(db, now + 74.seconds, id) == Ok(None)
+  assert recovery_page(db, id, now) == Ok([RecoveryRow(id: id, ready: 0)])
+  later = now + 75.seconds
+  assert recovery_page(db, id, later) == Ok([RecoveryRow(id: id, ready: 1)])
+  at_expiry = Clock.fixed(later)
+  assert update_link_archive(db, at_expiry, old, "expired", "", "", "broken", Some(404), "") ==
+    Error(Missing(entity: "link"))
+  next = must_ok_store(claim_archive(db, later, id)) or stop "reclaim"
+  assert update_link_archive(db, at_expiry, old, "stale", "", "old", "ok", Some(200), "old.jpg") ==
+    Error(Missing(entity: "link"))
+  broken = must_ok_store(
+    update_link_archive(db, at_expiry, next, "failed", "", "", "broken", Some(404), "")
+  )
+  assert broken.cover_url.empty?
+  assert pending_through(db) == Ok(0)
+  assert claim_archive(db, later, id) == Ok(None)
+  assert archive_counts(db) == Ok(ArchiveCounts(archived_ok: 0, archived_broken: 1))
+  assert prepare_rearchive(db, false, 200) == Ok([])
+  assert prepare_rearchive(db, true, 200) == Ok([id])
+  assert pending_through(db) == Ok(id)
+  _interrupted = must_ok_store(claim_archive(db, later, id)) or stop "retry"
+  assert recovery_page(db, id, later + 75.seconds) == Ok([RecoveryRow(id: id, ready: 1)])
+  retry = must_ok_store(claim_archive(db, later + 75.seconds, id)) or stop "explicit retry"
+  _done = must_ok_store(
+    update_link_archive(
+      db,
+      Clock.fixed(later + 75.seconds),
+      retry,
+      "final",
+      "",
+      "new",
+      "ok",
+      Some(200),
+      "new.jpg"
+    )
+  )
+  assert archive_counts(db) == Ok(ArchiveCounts(archived_ok: 1, archived_broken: 0))
+  assert claim_archive(db, later, id) == Ok(None)
+  _trash = must_ok_store(trash_link(db, clock, id))
+  assert archive_counts(db) == Ok(ArchiveCounts(archived_ok: 0, archived_broken: 0))
+end
+
+test "trashing revokes a claim even when the same link is immediately restored"
+  db = must_ok_store(open_database(Sqlite.fake(), "revoke.sqlite"))
+  now = Time.parse("2026-12-09T10:00:00Z") or stop "now"
+  clock = Clock.fixed(now)
+  assert init_schema(db, clock) == Ok(Unit)
+  _saved = must_ok_store(save_unsorted(db, clock, "https://example.com/item", "", "", ""))
+  id = must_ok_store(pending_through(db))
+  old = must_ok_store(claim_archive(db, now, id)) or stop "claim"
+  _trashed = must_ok_store(trash_link(db, clock, id))
+  assert recovery_page(db, id, now) == Ok([])
+  assert claim_archive(db, now, id) == Ok(None)
+  _restored = must_ok_store(restore_link(db, clock, id))
+  next = must_ok_store(claim_archive(db, now, id)) or stop "reclaim"
+  assert update_link_archive(db, clock, old, "old", "", "", "broken", None, "") ==
+    Error(Missing(entity: "link"))
+  result = must_ok_store(
+    update_link_archive(db, clock, next, "current", "", "yes", "ok", Some(200), "")
+  )
+  assert result.archived_text == "yes"
 end

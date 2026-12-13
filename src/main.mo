@@ -96,6 +96,12 @@ fn bootstrap(
   pool = try Archiver.start_pool(processes, wctx, settings.workers).map_error(
     fn(e) "mo-links archiver pool error: #{e.to_text}" end
   )
+  through = try Store.pending_through(db).map_error(
+    fn(e) "mo-links recovery query error: #{e.to_text}" end
+  )
+  try Archiver.resume_pending(processes, wctx, pool, through).map_error(
+    fn(e) "mo-links recovery spawn error: #{e.to_text}" end
+  )
   ctx = App.AppContext(
     sqlite: sqlite,
     db_path: settings.db_path,
@@ -223,7 +229,7 @@ test "bootstrap validates settings, starts event broker and archiver pool, and c
       assert sync_res.status == 200
       assert (sync_res.body_text or "").contains?("\"auto_archive_enabled?\":true")
       case ctx.archiver
-        Some(pool): Web.job_pool_stop(procs, pool)
+        Some(pool): assert Web.job_pool_stop(procs, pool)
         None: assert false
       end
       case ctx.events
