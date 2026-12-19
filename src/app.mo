@@ -5,12 +5,14 @@ use Auth
 use Events
 use Form
 use HttpServer
+use JobPool
 use Json
 use LinkUrl
 use Mcp
 use McpTools
 use OwnerAuth
 use Process
+use PubSub
 use Raindrop
 use Session
 use Store
@@ -27,8 +29,8 @@ struct AppContext
   clock: Clock
   rng: SecureRandom
   processes: Processes
-  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent)))
-  archiver: Option(Web.JobPool(Int))
+  events: Option(Pid(PubSub.PubSubCmd(Events.LinkEvent)))
+  archiver: Option(JobPool.JobPool(Int))
   coordinator: Option(SyncCoord.SyncCoordinator)
   auth: OwnerAuth.OwnerConfig
 end
@@ -831,8 +833,8 @@ fn make_test_context(
   clock: Clock,
   rng: SecureRandom,
   procs: Processes,
-  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent))),
-  archiver: Option(Web.JobPool(Int)),
+  events: Option(Pid(PubSub.PubSubCmd(Events.LinkEvent))),
+  archiver: Option(JobPool.JobPool(Int)),
   coord: Option(SyncCoord.SyncCoordinator),
   env: Env,
   db_path: Text
@@ -1128,7 +1130,7 @@ test "POST /api/save enforces bearer auth, detects canonical duplicates, rejects
       procs,
       8,
       fn(pid, mb)
-        _sub = must_ok_app(Web.pubsub_subscribe(procs, broker, Events.links_topic, pid))
+        _sub = must_ok_app(PubSub.subscribe(procs, broker, Events.links_topic, pid))
         created = Web.handle(
           router,
           ctx,
@@ -1161,7 +1163,7 @@ test "POST /api/save enforces bearer auth, detects canonical duplicates, rejects
           Ok(ev): Some(ev)
           Error(_): None
         end
-        _unsub = case Web.pubsub_unsubscribe(broker, Events.links_topic, pid)
+        _unsub = case PubSub.unsubscribe(broker, Events.links_topic, pid)
           Ok(_): Unit
           Error(_): Unit
         end
@@ -1176,7 +1178,7 @@ test "POST /api/save enforces bearer auth, detects canonical duplicates, rejects
       assert ev.title == "Great Read"
     None: assert false
   end
-  assert Web.pubsub_stop(procs, broker)
+  assert PubSub.shutdown(procs, broker)
 end
 
 test "HttpServer.fake runs full transport, SSE auth, and form CSRF logout flow"

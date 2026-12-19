@@ -3,8 +3,8 @@ expose LinkEvent(..), links_topic, from_bookmark, start_broker, publish, stream_
 use HttpServer
 use Json
 use Process
+use PubSub
 use Store
-use Web
 
 links_topic = "links"
 
@@ -30,15 +30,15 @@ fn from_bookmark(kind: Text, link: Store.Bookmark) : LinkEvent
   )
 end
 
-fn start_broker(processes: Processes) : Result(Pid(Web.PubSubCmd(LinkEvent)), Process.SpawnError)
-  Web.pubsub_start[LinkEvent](processes)
+fn start_broker(processes: Processes) : Result(Pid(PubSub.PubSubCmd(LinkEvent)), Process.SpawnError)
+  PubSub.start[LinkEvent](processes)
 end
 
-fn publish(broker: Option(Pid(Web.PubSubCmd(LinkEvent))), event: LinkEvent) : Unit
+fn publish(broker: Option(Pid(PubSub.PubSubCmd(LinkEvent))), event: LinkEvent) : Unit
   case broker
     None: Unit
     Some(pid):
-      case Web.pubsub_publish(pid, links_topic, event)
+      case PubSub.publish(pid, links_topic, event)
         Ok(_): Unit
         Error(_): Unit
       end
@@ -47,7 +47,7 @@ end
 
 fn stream_events(
   processes: Processes,
-  broker: Pid(Web.PubSubCmd(LinkEvent)),
+  broker: Pid(PubSub.PubSubCmd(LinkEvent)),
   stream: HttpServer.SseStream,
   max_events: Option(Int),
   ping_interval: Duration
@@ -56,14 +56,14 @@ fn stream_events(
     processes,
     64,
     fn(pid, mb)
-      case Web.pubsub_subscribe(processes, broker, links_topic, pid)
+      case PubSub.subscribe(processes, broker, links_topic, pid)
         Ok(_): Unit
         Error(_): return Unit
       end
       case stream.write_event(Some("connected"), None, "{\"status\":\"ok\"}")
         Ok(_): Unit
         Error(_):
-          _ = case Web.pubsub_unsubscribe(broker, links_topic, pid)
+          _ = case PubSub.unsubscribe(broker, links_topic, pid)
             Ok(_): Unit
             Error(_): Unit
           end
@@ -94,7 +94,7 @@ fn stream_events(
           Error(Process.Closed): break
         end
       end
-      _ = case Web.pubsub_unsubscribe(broker, links_topic, pid)
+      _ = case PubSub.unsubscribe(broker, links_topic, pid)
         Ok(_): Unit
         Error(_): Unit
       end
@@ -128,7 +128,7 @@ test "Events broker publishes LinkEvent messages to subscribed mailboxes"
     procs,
     8,
     fn(pid, mb)
-      case Web.pubsub_subscribe(procs, broker, links_topic, pid)
+      case PubSub.subscribe(procs, broker, links_topic, pid)
         Ok(_): Unit
         Error(_): stop "subscribe failed"
       end
@@ -137,7 +137,7 @@ test "Events broker publishes LinkEvent messages to subscribed mailboxes"
         Ok(m): Some(m)
         Error(_): None
       end
-      _ = case Web.pubsub_unsubscribe(broker, links_topic, pid)
+      _ = case PubSub.unsubscribe(broker, links_topic, pid)
         Ok(_): Unit
         Error(_): Unit
       end
@@ -150,5 +150,5 @@ test "Events broker publishes LinkEvent messages to subscribed mailboxes"
 
   assert got == Some(ev)
   publish(None, ev)
-  assert Web.pubsub_stop(procs, broker)
+  assert PubSub.shutdown(procs, broker)
 end

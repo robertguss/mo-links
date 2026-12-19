@@ -2,17 +2,18 @@ module McpTools
 expose McpContext(..), LinkSummary(..), build_server
 use Archiver
 use Events
+use JobPool
 use LinkUrl
 use Mcp
+use PubSub
 use Store
-use Web
 
 struct McpContext
   sqlite: Sqlite
   db_path: Text
   clock: Clock
-  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent)))
-  archiver: Option(Web.JobPool(Int))
+  events: Option(Pid(PubSub.PubSubCmd(Events.LinkEvent)))
+  archiver: Option(JobPool.JobPool(Int))
 end
 
 struct LinkSummary
