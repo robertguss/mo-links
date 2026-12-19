@@ -6,7 +6,6 @@ BookmarkView(..),
 SaveOutcome(..),
 LibraryCounts(..),
 open_database,
-open_private_database,
 init_schema,
 list_collections,
 create_collection,
@@ -26,7 +25,6 @@ restore_link,
 delete_link_permanently,
 search_fts,
 build_fts_query
-use Command
 use LinkUrl
 use Migrations
 use Session
@@ -185,37 +183,7 @@ fn schema_migrations() : List(Migrations.Migration)
 end
 
 fn open_database(sqlite: Sqlite, path: Text) : Result(Sqlite.Database, StoreError)
-  db = try sqlite.open(path).map_error(fn(e) Database(e) end)
-  _wal = try db.query("PRAGMA journal_mode = WAL", []).map_error(fn(e) Database(e) end)
-  _busy = try db.query("PRAGMA busy_timeout = 5000", []).map_error(fn(e) Database(e) end)
-  Ok(db)
-end
-
-fn chmod_private(command: Command, target: Text) : Result(Unit, StoreError)
-  confined = command.allow_programs(["chmod"])
-  out = try confined.run("chmod", ["600", target], 5.seconds).map_error(
-    fn(e) PermissionsFailed(reason: e.to_text) end
-  )
-  return Error(PermissionsFailed(reason: out.stderr.trim)) if not out.ok?
-  Ok(Unit)
-end
-
-fn open_private_database(sqlite: Sqlite, files: Files, command: Command, path: Text) : Result(
-  Sqlite.Database,
-  StoreError
-)
-  db = try open_database(sqlite, path)
-  return Ok(db) if path == ":memory:"
-  if files.exists?(path)
-    try chmod_private(command, path)
-  end
-  for suffix in ["-wal", "-shm", "-journal"]
-    sidecar = "#{path}#{suffix}"
-    if files.exists?(sidecar)
-      try chmod_private(command, sidecar)
-    end
-  end
-  Ok(db)
+  sqlite.open(path).map_error(fn(e) Database(e) end)
 end
 
 fn init_schema(db: Sqlite.Database, clock: Clock) : Result(Unit, StoreError)
@@ -919,32 +887,4 @@ test "link save, canonical duplicate detection, views, moves, trash, and FTS5 sy
   assert must_ok_store(search_fts(db, "VOPR", true, 20)).size == 0
   assert must_ok_store(search_fts(db, "fts5 OR (non-breaking) \"quotes\"", false, 20)).size == 0
   assert must_ok_store(search_fts(db, "   ", false, 20)).size == 0
-end
-
-test "open_private_database enforces 0o600 permissions on db and wal sidecars"
-  sql = Sqlite.fake()
-  files = Files.in_memory({"mo-links.sqlite": "", "mo-links.sqlite-wal": "wal"})
-  cmd = Command.fake(
-    Command.replies([
-      (Command.spec("chmod", ["600", "mo-links.sqlite"]), Command.ok_output("")),
-      (Command.spec("chmod", ["600", "mo-links.sqlite-wal"]), Command.ok_output(""))
-    ])
-  )
-  assert open_private_database(sql, files, cmd, "mo-links.sqlite") is Ok(_)
-
-  bad_cmd = Command.fake(
-    Command.replies([
-      (
-        Command.spec("chmod", ["600", "mo-links.sqlite"]),
-        Command.output(1, "", "permission denied")
-      )
-    ])
-  )
-  assert open_private_database(
-    sql,
-    Files.in_memory({"mo-links.sqlite": ""}),
-    bad_cmd,
-    "mo-links.sqlite"
-  ) is
-    Error(PermissionsFailed(reason: _))
 end

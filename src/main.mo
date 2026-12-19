@@ -2,10 +2,11 @@ module Main
 use App
 use Archiver
 use Auth
-use Command
 use Events
 use HttpServer
+use JobPool
 use OwnerAuth
+use PubSub
 use Store
 use SyncCoord
 use Web
@@ -66,8 +67,6 @@ end
 fn bootstrap(
   env: Env,
   sqlite: Sqlite,
-  files: Files,
-  command: Command,
   network: Network,
   clock: Clock,
   rng: SecureRandom,
@@ -78,7 +77,7 @@ fn bootstrap(
   auth_cfg = try OwnerAuth.config_from_env(env).map_error(
     fn(e) "mo-links auth config error: #{auth_error_message(e)}" end
   )
-  db = try Store.open_private_database(sqlite, files, command, settings.db_path).map_error(
+  db = try Store.open_database(sqlite, settings.db_path).map_error(
     fn(e) "mo-links database open error: #{e.to_text}" end
   )
   try Store.init_schema(db, clock).map_error(fn(e) "mo-links schema init error: #{e.to_text}" end)
@@ -115,8 +114,6 @@ end
 fn main(
   env: Env,
   sqlite: Sqlite,
-  files: Files,
-  command: Command,
   network: Network,
   clock: Clock,
   rng: SecureRandom,
@@ -125,17 +122,7 @@ fn main(
   coordinator: SyncCoord.SyncCoordinator,
   console: Console
 )
-  (settings, ctx) = case bootstrap(
-    env,
-    sqlite,
-    files,
-    command,
-    network,
-    clock,
-    rng,
-    processes,
-    coordinator
-  )
+  (settings, ctx) = case bootstrap(env, sqlite, network, clock, rng, processes, coordinator)
     Ok(pair): pair
     Error(msg):
       console.error(msg)
@@ -158,6 +145,14 @@ fn main(
     Ok(_): Unit
     Error(e): console.error("mo-links server stopped with error: #{e.to_text}")
   end
+  case ctx.archiver
+    Some(pool): _ = JobPool.shutdown(processes, pool)
+    None: Unit
+  end
+  case ctx.events
+    Some(broker): _ = PubSub.shutdown(processes, broker)
+    None: Unit
+  end
 end
 
 test "bootstrap validates settings, starts event broker and archiver pool, and connects SyncCoordinator"
@@ -172,17 +167,7 @@ test "bootstrap validates settings, starts event broker and archiver pool, and c
   end
 
   bad_port_env = Env.of({"MO_LINKS_PORT": "99999"})
-  case bootstrap(
-    bad_port_env,
-    Sqlite.fake(),
-    Files.in_memory({}),
-    Command.fake(Command.replies([])),
-    Network.fake({}),
-    clock,
-    rng,
-    procs,
-    coord
-  )
+  case bootstrap(bad_port_env, Sqlite.fake(), Network.fake({}), clock, rng, procs, coord)
     Error(msg): assert msg == "mo-links config error: MO_LINKS_PORT must be between 1 and 65535"
     Ok(_): assert false
   end
@@ -196,20 +181,7 @@ test "bootstrap validates settings, starts event broker and archiver pool, and c
     "MO_LINKS_SESSION_SECRET": "strong-bootstrap-session-secret-32b",
     "MO_LINKS_API_TOKEN": "boot_api_tok"
   })
-  cmd_ok = Command.fake(
-    Command.replies([(Command.spec("chmod", ["600", "links.sqlite"]), Command.ok_output(""))])
-  )
-  case bootstrap(
-    good_env,
-    Sqlite.fake(),
-    Files.in_memory({"links.sqlite": ""}),
-    cmd_ok,
-    Network.fake({}),
-    clock,
-    rng,
-    procs,
-    coord
-  )
+  case bootstrap(good_env, Sqlite.fake(), Network.fake({}), clock, rng, procs, coord)
     Ok((settings, ctx)):
       assert settings.db_path == "links.sqlite"
       assert settings.workers == 2
@@ -223,11 +195,11 @@ test "bootstrap validates settings, starts event broker and archiver pool, and c
       assert sync_res.status == 200
       assert (sync_res.body_text or "").contains?("\"auto_archive_enabled?\":true")
       case ctx.archiver
-        Some(pool): Web.job_pool_stop(procs, pool)
+        Some(pool): _ = JobPool.shutdown(procs, pool)
         None: assert false
       end
       case ctx.events
-        Some(broker): assert Web.pubsub_stop(procs, broker)
+        Some(broker): assert PubSub.shutdown(procs, broker)
         None: assert false
       end
     Error(_): stop "expected bootstrap Ok"
@@ -237,8 +209,6 @@ test "bootstrap validates settings, starts event broker and archiver pool, and c
   main(
     Env.of({}),
     Sqlite.fake(),
-    Files.in_memory({}),
-    Command.fake(Command.replies([])),
     Network.fake({}),
     clock,
     rng,

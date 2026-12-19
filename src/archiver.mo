@@ -12,12 +12,13 @@ enqueue_link
 use Events
 use HtmlExtract
 use Http
+use JobPool
 use LinkUrl
 use Process
+use PubSub
 use Store
 use SyncCoord
 use Url
-use Web
 
 max_redirects = 5
 max_body_bytes = 2097152
@@ -37,7 +38,7 @@ struct WorkerContext
   db_path: Text
   network: Network
   clock: Clock
-  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent)))
+  events: Option(Pid(PubSub.PubSubCmd(Events.LinkEvent)))
   coordinator: Option(SyncCoord.SyncCoordinator)
 end
 
@@ -119,7 +120,7 @@ fn archive_link(
   db_path: Text,
   network: Network,
   clock: Clock,
-  events: Option(Pid(Web.PubSubCmd(Events.LinkEvent))),
+  events: Option(Pid(PubSub.PubSubCmd(Events.LinkEvent))),
   coordinator: Option(SyncCoord.SyncCoordinator),
   link_id: Int
 ) : Result(Store.Bookmark, Store.StoreError)
@@ -197,7 +198,7 @@ fn run_worker_job(wctx: WorkerContext, link_id: Int) : Unit
 end
 
 fn start_pool(processes: Processes, wctx: WorkerContext, concurrency: Int) : Result(
-  Web.JobPool(Int),
+  JobPool.JobPool(Int),
   Process.SpawnError
 )
   workers = if concurrency < 1
@@ -207,13 +208,13 @@ fn start_pool(processes: Processes, wctx: WorkerContext, concurrency: Int) : Res
   else
     concurrency
   end
-  Web.job_pool_start[Int, WorkerContext](processes, wctx, workers, run_worker_job)
+  JobPool.start[Int, WorkerContext](processes, wctx, workers, run_worker_job)
 end
 
-fn enqueue_link(pool: Option(Web.JobPool(Int)), link_id: Int) : Unit
+fn enqueue_link(pool: Option(JobPool.JobPool(Int)), link_id: Int) : Unit
   case pool
     None: Unit
-    Some(p): _ = case Web.job_pool_enqueue(p, link_id)
+    Some(p): _ = case JobPool.enqueue(p, link_id)
       Ok(_): Unit
       Error(_): Unit
     end
@@ -324,8 +325,8 @@ test "bounded job pool archives saved links into FTS5 and classifies broken link
   pool = must_ok_arch(start_pool(procs, wctx, 2))
   enqueue_link(Some(pool), l_good.id)
   enqueue_link(Some(pool), l_bad.id)
-  assert Web.job_pool_drain(procs, pool, 5.seconds)
-  Web.job_pool_stop(procs, pool)
+  assert JobPool.drain(procs, pool, 5.seconds)
+  assert JobPool.shutdown(procs, pool)
 
   refreshed_good = must_ok_arch(Store.get_link(db, l_good.id)) or stop "missing good"
   assert refreshed_good.status == "ok"

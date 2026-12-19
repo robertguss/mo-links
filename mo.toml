@@ -1,3 +1,5 @@
 [package]
 name = "mo-links"
 version = "0.2.0"
+mo = ">=0.9.5"
+entry = "src/main.mo"
