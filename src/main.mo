@@ -145,6 +145,14 @@ fn main(
     Ok(_): Unit
     Error(e): console.error("mo-links server stopped with error: #{e.to_text}")
   end
+  case ctx.archiver
+    Some(pool): _ = JobPool.shutdown(processes, pool)
+    None: Unit
+  end
+  case ctx.events
+    Some(broker): _ = PubSub.shutdown(processes, broker)
+    None: Unit
+  end
 end
 
 test "bootstrap validates settings, starts event broker and archiver pool, and connects SyncCoordinator"
